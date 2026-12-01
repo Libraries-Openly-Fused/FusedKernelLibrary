@@ -40,6 +40,16 @@
 #if defined(FK_HOST_RUNTIME_MATH)
 #include <cmath>
 #endif
+// FK_DEVICE_RUNTIME_MATH: the device passes of nvcc and HIP can tell constant evaluation from run time too
+// (__builtin_is_constant_evaluated in device code). Only cxp::round_cast uses it, to call the rounding conversion intrinsics of
+// CUDA and HIP at run time; every other function keeps its written code on the device. NVRTC keeps the written code.
+#if !defined(FK_DEVICE_RUNTIME_MATH) && (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && !defined(NVRTC_COMPILER)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_is_constant_evaluated)
+#define FK_DEVICE_RUNTIME_MATH 1
+#endif
+#endif
+#endif
 
 namespace cxp {
     template <typename T>
@@ -396,6 +406,78 @@ namespace cxp {
         FK_HOST_DEVICE_FUSE auto f(const T& val) {
             static_assert(fk::AreSS<OT, T>::value || fk::AreVVEqCN<OT, T>::value,
                 "Can only cast from scalar to scalar or from vector to vector of the same number of channels.");
+            return Exec<BaseFunc>::exec(val);
+        }
+    };
+
+    // round_cast<OT>: rounds a float or a double to the nearest integer, ties to even, and converts it to the integer type OT
+    // (to the base type of OT, channel by channel, when OT is a vector type), as CUDA's __float2int_rn and __float2uint_rn do.
+    // It does not clamp or saturate (cxp::saturate_cast does). The result is the same on every back end when the rounded value is
+    // in the range of the integer type: for uchar, every input in [-0.5, 255.5). Outside that range, and for NaN and the
+    // infinities, the result is the target's:
+    //   - CUDA: the intrinsics clamp to the range of int, unsigned int, long long or unsigned long long (a negative input gives 0 for
+    //     the unsigned types), and the conversion to a narrower type then wraps (300.f gives 44 as a uchar);
+    //   - HIP: the intrinsics of the same names round, then convert with a C++ cast, which is not defined there (the conversion
+    //     instructions of AMD GPUs clamp);
+    //   - the host: std::nearbyint and static_cast, which are not defined there;
+    //   - constant evaluation: it does not compile.
+    // How it rounds:
+    //   - CUDA and HIP device code (FK_DEVICE_RUNTIME_MATH): the intrinsics (__float2int_rn, __float2uint_rn, __float2ll_rn,
+    //     __float2ull_rn and the __double2* ones), one rounding conversion (cvt.rni on NVIDIA GPUs; v_rndne and v_cvt on AMD
+    //     GPUs), then a static_cast to a narrower type;
+    //   - the host at run time (FK_HOST_RUNTIME_MATH): std::nearbyint, with the default rounding mode (to nearest), then static_cast;
+    //   - constant evaluation, and the compilers that cannot tell it from run time: cxp::nearbyint, then static_cast.
+    template <typename OT>
+    struct round_cast {
+        struct BaseFunc {
+            using InstanceType = fk::UnaryType;
+            template <typename ST>
+            FK_HOST_DEVICE_FUSE auto exec(const ST& s) {
+                using Out = fk::VBase<OT>;
+                static_assert(std::is_floating_point_v<ST>, "round_cast rounds a float or a double");
+                static_assert(std::is_integral_v<Out> && !std::is_same_v<Out, bool>,
+                              "round_cast converts to an integer type other than bool");
+#if defined(FK_DEVICE_RUNTIME_MATH)
+                if (!__builtin_is_constant_evaluated()) {
+                    if constexpr (std::is_same_v<ST, float>) {
+                        if constexpr (sizeof(Out) > sizeof(int)) {
+                            if constexpr (std::is_signed_v<Out>) {
+                                return static_cast<Out>(__float2ll_rn(s));
+                            } else {
+                                return static_cast<Out>(__float2ull_rn(s));
+                            }
+                        } else if constexpr (std::is_signed_v<Out>) {
+                            return static_cast<Out>(__float2int_rn(s));
+                        } else {
+                            return static_cast<Out>(__float2uint_rn(s));
+                        }
+                    } else {
+                        static_assert(std::is_same_v<ST, double>, "round_cast rounds a float or a double");
+                        if constexpr (sizeof(Out) > sizeof(int)) {
+                            if constexpr (std::is_signed_v<Out>) {
+                                return static_cast<Out>(__double2ll_rn(s));
+                            } else {
+                                return static_cast<Out>(__double2ull_rn(s));
+                            }
+                        } else if constexpr (std::is_signed_v<Out>) {
+                            return static_cast<Out>(__double2int_rn(s));
+                        } else {
+                            return static_cast<Out>(__double2uint_rn(s));
+                        }
+                    }
+                }
+#elif defined(FK_HOST_RUNTIME_MATH)
+                if (!__builtin_is_constant_evaluated()) {
+                    return static_cast<Out>(std::nearbyint(s));
+                }
+#endif
+                return static_cast<Out>(nearbyint::BaseFunc::exec(s));
+            }
+        };
+        template <typename T>
+        FK_HOST_DEVICE_FUSE auto f(const T& val) {
+            static_assert(fk::AreSS<OT, T>::value || fk::AreVVEqCN<OT, T>::value,
+                "Can only round_cast from scalar to scalar or from vector to vector of the same number of channels.");
             return Exec<BaseFunc>::exec(val);
         }
     };
