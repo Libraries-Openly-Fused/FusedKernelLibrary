@@ -34,9 +34,10 @@ namespace fk {
 
     // RoundCast<I, O>: rounds to the nearest integer, ties to even, then converts to the integer type O, as CUDA's __float2int_rn
     // and __float2uint_rn. I is float or double, or a vector of them; O an integer type, or a vector of it with the same number
-    // of channels. Unlike SaturateCast it does not clamp: the result is the same on every back end when the rounded value is in
-    // the range of O (for uchar, every input in [-0.5, 255.5)), and is the target's outside it (see cxp::round_cast). On the GPUs it
-    // is one rounding conversion, with no branches.
+    // of channels. Unlike SaturateCast it adds no clamping of its own: the result is the same on every back end when the rounded
+    // value is in the range of O (for uchar, every input in [-0.5, 255.5)), and is the target's outside it, which may clamp (CUDA's
+    // __float2uint_rn gives 0 for negative inputs) or not (see cxp::round_cast). On the GPUs it is one rounding conversion, with no
+    // branches.
     template <typename I, typename O>
     struct RoundCast {
     private:

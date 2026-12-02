@@ -18,8 +18,11 @@
 //   2. on the back end (the device for CUDA and HIP), with TestCaseBuilder: the ties and the other values for uchar, ushort, short,
 //      int, long long and unsigned long long, from float and from double, and the vector types. Every value is in the range
 //      where the result is the same on every back end: its rounded value is in the range of the output type;
-//   3. every float in [0, 255] (and -0), converted to uchar: on the host at run time, and on the back end, both against
-//      static_cast<uchar>(std::nearbyint(value)) with the default rounding mode. On the host the same values are converted to int too.
+//   3. conversions to uchar against static_cast<uchar>(std::nearbyint(value)) with the default rounding mode:
+//      - on the GPU back ends (CUDA, HIP), every float in [0, 255] and -0 (1,132,396,546 values);
+//      - on the CPU back end and on the host at run time, a fixed subset: every float within 64 ulps of each integer and each
+//        half-integer from -0.5 to 255.5, every 1021st float in [-0.5, 255], 255 and -0. On the host the subset is converted to int too.
+//      The full range was checked once on the CPU too, with 0 differences (FKL #445); it took about 110 s, too long for every CI run.
 #include <tests/main.h>
 
 #include <fused_kernel/algorithms/basic_ops/cast.h>
@@ -32,6 +35,8 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <vector>
 
 namespace round_cast_test {
 
@@ -45,7 +50,7 @@ static_assert(cxp::round_cast<uchar>::f(-0.5f) == 0 && cxp::round_cast<uchar>::f
 static_assert(cxp::round_cast<int>::f(-2.5f) == -2 && cxp::round_cast<int>::f(-1.5f) == -2 && cxp::round_cast<int>::f(-0.5f) == 0 &&
               cxp::round_cast<int>::f(-1000.5f) == -1000 && cxp::round_cast<int>::f(1000.5f) == 1000,
               "the negative ties go to even (float to int)");
-static_assert(cxp::round_cast<int>::f(2.5) == 2 && cxp::round_cast<int>::f(3.5) == 4 && cxp::round_cast<int>::f(-2147483647.5) == -2147483647 - 1,
+static_assert(cxp::round_cast<int>::f(2.5) == 2 && cxp::round_cast<int>::f(3.5) == 4 && cxp::round_cast<int>::f(-2147483647.5) == std::numeric_limits<int>::min(),
               "double to int");
 static_assert(cxp::round_cast<long long>::f(4294967296.5) == 4294967296LL && cxp::round_cast<unsigned long long>::f(2.5) == 2ULL,
               "double to the 64 bit integers");
@@ -68,7 +73,7 @@ void addBackEndTests() {
         std::array<int, 10>{-2, -2, 0, 0, 2, 2, -1000, 1000, 16777215, -16777215});
     TestCaseBuilder<fk::RoundCast<double, int>>::addTest(testCases,
         std::array<double, 7>{0.5, 1.5, 2.5, 254.5, -2.5, 2147483646.5, -2147483647.5},
-        std::array<int, 7>{0, 2, 2, 254, -2, 2147483646, -2147483647 - 1});
+        std::array<int, 7>{0, 2, 2, 254, -2, 2147483646, std::numeric_limits<int>::min()});
     TestCaseBuilder<fk::RoundCast<float, ushort>>::addTest(testCases,
         std::array<float, 5>{0.5f, 1.5f, 65534.5f, 65535.f, 32768.5f},
         std::array<ushort, 5>{0, 2, 65534, 65535, 32768});
@@ -95,9 +100,14 @@ void addBackEndTests() {
         std::array<fk::uint2, 2>{fk::uint2{2u, 4u}, fk::uint2{0u, 65536u}});
 }
 
-// 3. Every float in [0, 255], and -0
+// 3. Every float in [0, 255] and -0 on the GPU back ends; a fixed subset on the CPU back end and on the host
 constexpr uint32_t lastBits = 0x437F0000u;  // 255.f
 static_assert(lastBits == 1132396544u, "the bits of 255.f");
+#if defined(__NVCC__) || defined(FK_HIP_BACKEND)
+constexpr bool everyFloatOnBackEnd = true;
+#else
+constexpr bool everyFloatOnBackEnd = false;
+#endif
 
 inline float floatFromBits(const uint32_t bits) {
     float value;
@@ -105,14 +115,56 @@ inline float floatFromBits(const uint32_t bits) {
     return value;
 }
 
+inline uint32_t bitsFromFloat(const float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(float));
+    return bits;
+}
+
 inline uchar referenceUchar(const float value) {
     return static_cast<uchar>(std::nearbyint(value));
 }
 
-bool exhaustiveOnHost() {
-    uint64_t checked{0}, differ{0}, differInt{0};
-    const auto checkOne = [&](const float value) {
-        ++checked;
+// The subset: every float within 64 ulps of each integer and each half-integer from -0.5 to 255.5, every 1021st float from
+// 0 to 255 and from -0.5 to -0, and 255.f and -0. Only values in [-0.5, 255.5) are kept, where the conversion to uchar is defined.
+constexpr uint32_t nearUlps = 64;
+constexpr uint32_t stride = 1021;
+std::vector<float> subsetValues() {
+    std::vector<float> values;
+    const auto keep = [&](const float value) {
+        if (value >= -0.5f && value < 255.5f) {
+            values.push_back(value);
+        }
+    };
+    for (int twice = -1; twice <= 511; ++twice) {
+        const float center = static_cast<float>(twice) * 0.5f;
+        if (center == 0.f) {
+            for (uint32_t i = 0; i <= nearUlps; ++i) {
+                keep(floatFromBits(i));
+                keep(floatFromBits(0x80000000u | i));
+            }
+        } else {
+            const uint32_t bits = bitsFromFloat(center);
+            for (uint32_t i = bits - nearUlps; i <= bits + nearUlps; ++i) {
+                keep(floatFromBits(i));
+            }
+        }
+    }
+    for (uint32_t bits = 0; bits <= lastBits; bits += stride) {
+        keep(floatFromBits(bits));
+    }
+    for (uint32_t bits = 0x80000000u; bits <= bitsFromFloat(-0.5f); bits += stride) {
+        keep(floatFromBits(bits));
+    }
+    keep(255.f);
+    keep(-0.f);
+    return values;
+}
+
+bool checkOnHost() {
+    const std::vector<float> values = subsetValues();
+    uint64_t differ{0}, differInt{0};
+    for (const float value : values) {
         if (cxp::round_cast<uchar>::f(value) != referenceUchar(value)) {
             if (++differ <= 5) {
                 std::cout << "host: round_cast<uchar>(" << value << ") = " << static_cast<int>(cxp::round_cast<uchar>::f(value))
@@ -122,37 +174,37 @@ bool exhaustiveOnHost() {
         if (fk::RoundCast<float, int>::exec(value) != static_cast<int>(std::nearbyint(value))) {
             ++differInt;
         }
-    };
-    for (uint32_t bits = 0; bits <= lastBits; ++bits) {
-        checkOne(floatFromBits(bits));
     }
-    checkOne(-0.f);
-    std::cout << "Every float in [0, 255] and -0 on the host: " << checked << " values, " << differ << " differ (uchar), "
-              << differInt << " differ (int): " << (differ == 0 && differInt == 0 ? "\033[32mSuccess!!\033[0m" : "\033[31mFAIL!!\033[0m")
-              << std::endl;
-    return checked == uint64_t{lastBits} + 2 && differ == 0 && differInt == 0;
+    std::cout << "The subset on the host: " << values.size() << " values, " << differ << " differ (uchar), " << differInt
+              << " differ (int): " << (differ == 0 && differInt == 0 ? "\033[32mSuccess!!\033[0m" : "\033[31mFAIL!!\033[0m") << std::endl;
+    return !values.empty() && differ == 0 && differInt == 0;
 }
 
-bool exhaustiveOnBackEnd() {
+bool checkOnBackEnd() {
+    // the GPUs: every float from 0 to 255.f (by its bits), then -0; the CPU: the subset
+    const std::vector<float> subset = everyFloatOnBackEnd ? std::vector<float>{} : subsetValues();
+    const uint64_t total = everyFloatOnBackEnd ? uint64_t{lastBits} + 2 : subset.size();
+    const auto valueAt = [&](const uint64_t index) {
+        if (!everyFloatOnBackEnd) {
+            return subset[index];
+        }
+        return index <= lastBits ? floatFromBits(static_cast<uint32_t>(index)) : -0.f;
+    };
     constexpr uint32_t chunk = 1u << 24;
     fk::Stream stream;
     fk::Ptr1D<float> input(chunk);
     fk::Ptr1D<uchar> output(chunk);
     uint64_t checked{0}, differ{0};
-    for (uint64_t first = 0; first <= lastBits; first += chunk) {
-        const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(chunk, uint64_t{lastBits} + 1 - first));
-        const bool last = first + chunk > lastBits;
+    for (uint64_t first = 0; first < total; first += chunk) {
+        const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(chunk, total - first));
         for (uint32_t i = 0; i < chunk; ++i) {
-            // the last chunk also holds -0; the rest of it is 0
-            const float value = i < count ? floatFromBits(static_cast<uint32_t>(first + i)) : (i == count ? -0.f : 0.f);
-            input.at(fk::Point{static_cast<int>(i), 0, 0}) = value;
+            input.at(fk::Point{static_cast<int>(i), 0, 0}) = i < count ? valueAt(first + i) : 0.f;
         }
         input.upload(stream);
         fk::Executor<fk::TransformDPP<>>::executeOperations(input, output, stream, fk::RoundCast<float, uchar>::build());
         output.download(stream);
         stream.sync();
-        const uint32_t toCheck = last ? count + 1 : count;
-        for (uint32_t i = 0; i < toCheck; ++i) {
+        for (uint32_t i = 0; i < count; ++i) {
             const float value = input.at(fk::Point{static_cast<int>(i), 0, 0});
             const uchar got = output.at(fk::Point{static_cast<int>(i), 0, 0});
             ++checked;
@@ -164,17 +216,17 @@ bool exhaustiveOnBackEnd() {
             }
         }
     }
-    std::cout << "Every float in [0, 255] and -0 on the back end: " << checked << " values, " << differ << " differ: "
-              << (differ == 0 ? "\033[32mSuccess!!\033[0m" : "\033[31mFAIL!!\033[0m") << std::endl;
-    return checked == uint64_t{lastBits} + 2 && differ == 0;
+    std::cout << (everyFloatOnBackEnd ? "Every float in [0, 255] and -0" : "The subset") << " on the back end: " << checked
+              << " values, " << differ << " differ: " << (differ == 0 ? "\033[32mSuccess!!\033[0m" : "\033[31mFAIL!!\033[0m") << std::endl;
+    return checked == total && total > 0 && differ == 0;
 }
 
 } // namespace round_cast_test
 
 START_ADDING_TESTS
 round_cast_test::addBackEndTests();
-testCases["RoundCast every float in [0, 255], host"] = round_cast_test::exhaustiveOnHost;
-testCases["RoundCast every float in [0, 255], back end"] = round_cast_test::exhaustiveOnBackEnd;
+testCases["RoundCast near every integer and half-integer, host"] = round_cast_test::checkOnHost;
+testCases["RoundCast every float in [0, 255] (GPUs) or the subset (CPU), back end"] = round_cast_test::checkOnBackEnd;
 STOP_ADDING_TESTS
 
 int launch() {
