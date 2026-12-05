@@ -29,7 +29,7 @@
 //   TransformDPP<ParArch::CPU>, so both give the same results (float results up to the last bits, where the compiler
 //   contracts a * b + c into a fused multiply-add differently). DivergentBatchTransformDPP has no CPU executor in this
 //   branch.
-// - the image processing DPPs (algorithms/image_processing/: morphology.h, linear_filter.h, median_filter.h and the
+// - the image processing DPPs (algorithms/image_processing/: stencil.h, median_filter.h and the
 //   *_fast.h DPPs): their CPU_MULTITHREAD version, with its Executor (executeOperations on a
 //   Stream_<ParArch::CPU_MULTITHREAD>&), is in their own header. It runs the per row code of their ParArch::CPU version, so the results are the same in the same
 //   way. These headers are not included here.

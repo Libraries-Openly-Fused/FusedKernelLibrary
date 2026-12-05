@@ -17,11 +17,12 @@
 #include <fused_kernel/fused_kernel.h>
 
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
+#include <fused_kernel/algorithms/basic_ops/cast.h>
 #include <fused_kernel/algorithms/basic_ops/logical.h>
 #include <fused_kernel/algorithms/basic_ops/memory_operations.h>
 #include <fused_kernel/algorithms/image_processing/crop.h>
-#include <fused_kernel/algorithms/image_processing/morphology.h>
 #include <fused_kernel/algorithms/image_processing/resize.h>
+#include <fused_kernel/algorithms/image_processing/stencil.h>
 
 #include <algorithm>
 #include <array>
@@ -37,27 +38,53 @@ namespace fk {
 
 namespace {
 
-using Details = MorphologyDPPDetails<float, 16, 8, 7, 7>;
+// The morphology of StencilDPP (it replaced MorphologyDPP): a window without weights, and every MorphologyDPP
+// reducer R is the pass (Cast<float, float>, R, Cast<float, float>), with a finalizer F (Cast<float, float>, R, F).
+// A case is the size of the image and the window: MorphologyDPPDetails held both, StencilDPPDetails holds the window,
+// and the sizes come from the read.
+struct Details {
+    int width;
+    int height;
+    int maskW;
+    int maskH;
+    int anchorX;
+    int anchorY;
+};
+using DoubleDetails = Details;
+using VectorDetails = Details;
+using Window = StencilDPPDetails<StencilWeights::NONE, 16, 8, 7, 7>;
+
+Window windowOf(const Details& details) {
+    return Window{details.maskW, details.maskH, details.anchorX, details.anchorY};
+}
+
+template <typename Reducer>
+auto pass(const Reducer& reducer) {
+    return make_tuple(Cast<float, float>::build(), reducer, Cast<float, float>::build());
+}
+
+template <typename Reducer, typename Finalizer>
+auto pass(const Reducer& reducer, const Finalizer& finalizer) {
+    return make_tuple(Cast<float, float>::build(), reducer, finalizer);
+}
+
 using MinReducer = Min<float, float, float, UnaryType>;
 using MaxReducer = Max<float, float, float, UnaryType>;
-using MinIOp = decltype(MinReducer::build());
-using MaxIOp = decltype(MaxReducer::build());
+using MinPass = decltype(pass(MinReducer::build()));
+using MaxPass = decltype(pass(MaxReducer::build()));
+using HostRead = decltype(PerThreadRead<ND::_2D, float>::build(std::declval<RawPtr<ND::_2D, float>>()));
+using HostWrite = decltype(PerThreadWrite<ND::_2D, float>::build(std::declval<RawPtr<ND::_2D, float>>()));
 
-static_assert(MorphologyDPP<ParArch::CPU, Details>::
-              template validReducerCount<Tuple<MinIOp>>);
-static_assert(!MorphologyDPP<ParArch::CPU, Details>::
-              template validReducerCount<Tuple<>>);
-static_assert(!MorphologyDPP<ParArch::CPU, Details>::
-              template validReducerCount<
-                  Tuple<MinIOp, MaxIOp, MinIOp, MaxIOp, MinIOp>>);
-static_assert(Details::MAX_MASK_WIDTH == 7 && Details::MAX_MASK_HEIGHT == 7);
+// 1 to 4 passes (MorphologyDPP's validReducerCount)
+static_assert(stencil_detail::iopsAreValid<Window, HostRead, NullType, Tuple<MinPass>, HostWrite>);
+static_assert(stencil_detail::iopsAreValid<Window, HostRead, NullType, Tuple<MinPass, MaxPass, MinPass, MaxPass>,
+                                           HostWrite>);
+static_assert(!stencil_detail::iopsAreValid<Window, HostRead, NullType, Tuple<>, HostWrite>);
+static_assert(!stencil_detail::iopsAreValid<Window, HostRead, NullType,
+                                            Tuple<MinPass, MaxPass, MinPass, MaxPass, MinPass>, HostWrite>);
+static_assert(Window::MAX_WINDOW_WIDTH == 7 && Window::MAX_WINDOW_HEIGHT == 7);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
-static_assert(MorphologyDPP<ParArch::CPU_MULTITHREAD, Details>::PAR_ARCH ==
-              ParArch::CPU_MULTITHREAD);
-static_assert(MorphologyDPP<ParArch::CPU_MULTITHREAD, Details>::
-              template validReducerCount<Tuple<MinIOp, MaxIOp, MinIOp, MaxIOp>>);
-static_assert(!MorphologyDPP<ParArch::CPU_MULTITHREAD, Details>::
-              template validReducerCount<Tuple<>>);
+static_assert(StencilDPP<ParArch::CPU_MULTITHREAD, Window>::PAR_ARCH == ParArch::CPU_MULTITHREAD);
 #endif
 
 size_t pixelIndex(const int x, const int y, const int width) {
@@ -159,7 +186,7 @@ bool matchesOracle(const char* backend, const char* name,
     return true;
 }
 
-// Runs MorphologyDPP<PA, D> on stream through executeOperations: true if it
+// Runs StencilDPP<PA, Window> on stream through executeOperations: true if it
 // ran (or was enqueued or launched), false if the executor rejected the
 // arguments with std::invalid_argument
 template <ParArch PA, typename D, typename ReadIOp, typename WriteIOp,
@@ -167,12 +194,19 @@ template <ParArch PA, typename D, typename ReadIOp, typename WriteIOp,
 bool runMorphology(Stream_<PA>& stream, const D& details, const ReadIOp& read,
                    const WriteIOp& write, const Reducers& reducers) {
     try {
-        executeOperations<MorphologyDPP<PA, D>>(stream, details, read, write,
-                                                reducers);
+        executeOperations<StencilDPP<PA, Window>>(stream, windowOf(details), read, reducers, write);
         return true;
     } catch (const std::invalid_argument&) {
         return false;
     }
+}
+
+// Runs StencilDPP<ParArch::CPU, Window> (the case's window) with read, reducers (the passes) and write. The argument
+// order of MorphologyDPP's executor (read, write, reducers) is kept in the test
+template <typename ReadIOp, typename WriteIOp, typename Passes>
+void execMorphology(Stream_<ParArch::CPU>& stream, const Details& details, const ReadIOp& read, const WriteIOp& write,
+                    const Passes& passes) {
+    executeOperations<StencilDPP<ParArch::CPU, Window>>(stream, windowOf(details), read, passes, write);
 }
 
 // The stream of the ParArch::CPU executions: they run before
@@ -182,7 +216,7 @@ Stream_<ParArch::CPU>& hostStream() {
     return stream;
 }
 
-// Runs the case with MorphologyDPP<ParArch::CPU> and returns its output in
+// Runs the case with StencilDPP<ParArch::CPU> and returns its output in
 // result. With inPlace, the output is written over the input.
 template <typename Reducers>
 bool runCpuCase(const char* name, const Details& details,
@@ -194,8 +228,7 @@ bool runCpuCase(const char* name, const Details& details,
     std::vector<float> output(input.size(), -777.f);
     std::vector<float>& target = inPlace ? input : output;
 
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, makeRead(hostPtr(input, details)),
+    execMorphology(hostStream(), details, makeRead(hostPtr(input, details)),
         makeWrite(hostPtr(target, details)), reducers);
     result = target;
     return matchesOracle("CPU", name, target,
@@ -267,18 +300,17 @@ bool runMtChained() {
     const Details details{97, 61, 5, 3, 2, 1};
     const Details closeDetails{97, 61, 3, 5, 1, 2};
     const std::vector<float> original = makeInput(details);
-    const auto minOp = MinReducer::build();
-    const auto maxOp = MaxReducer::build();
+    const auto minOp = pass(MinReducer::build());
+    const auto maxOp = pass(MaxReducer::build());
 
     std::vector<float> cpuA = original;
     std::vector<float> cpuB(original.size(), -777.f);
     std::vector<float> cpuC(original.size(), -777.f);
-    using CPUDPP = MorphologyDPP<ParArch::CPU, Details>;
-    executeOperations<CPUDPP>(hostStream(), details, makeRead(hostPtr(cpuA, details)),
+    execMorphology(hostStream(), details, makeRead(hostPtr(cpuA, details)),
                  makeWrite(hostPtr(cpuB, details)), make_tuple(minOp));
-    executeOperations<CPUDPP>(hostStream(), details, makeRead(hostPtr(cpuB, details)),
+    execMorphology(hostStream(), details, makeRead(hostPtr(cpuB, details)),
                  makeWrite(hostPtr(cpuC, details)), make_tuple(maxOp));
-    executeOperations<CPUDPP>(hostStream(), closeDetails, makeRead(hostPtr(cpuC, details)),
+    execMorphology(hostStream(), closeDetails, makeRead(hostPtr(cpuC, details)),
                  makeWrite(hostPtr(cpuC, details)),
                  make_tuple(maxOp, minOp));
 
@@ -288,14 +320,14 @@ bool runMtChained() {
     MTStream stream;
     bool launched = runMorphology(stream, details, makeRead(hostPtr(a, details)),
                                   makeWrite(hostPtr(b, details)),
-                                  make_tuple(MinReducer::build()));
+                                  make_tuple(pass(MinReducer::build())));
     launched = runMorphology(stream, details, makeRead(hostPtr(b, details)),
                              makeWrite(hostPtr(c, details)),
-                             make_tuple(MaxReducer::build())) &&
+                             make_tuple(pass(MaxReducer::build()))) &&
                launched;
     launched = runMorphology(stream, closeDetails, makeRead(hostPtr(c, details)),
                              makeWrite(hostPtr(c, details)),
-                             make_tuple(MaxReducer::build(), MinReducer::build())) &&
+                             make_tuple(pass(MaxReducer::build()), pass(MinReducer::build()))) &&
                launched;
     stream.sync();
     if (!launched) {
@@ -321,15 +353,15 @@ bool runMtInvalid() {
     const auto read = makeRead(hostPtr(input, invalid));
     const auto write = makeWrite(hostPtr(output, invalid));
     MTStream stream;
-    bool launched = runMorphology(stream, invalid, read, write, make_tuple(MinReducer::build()));
-    launched = runMorphology(stream, invalid, read, write, make_tuple(MaxReducer::build())) || launched;
+    bool launched = runMorphology(stream, invalid, read, write, make_tuple(pass(MinReducer::build())));
+    launched = runMorphology(stream, invalid, read, write, make_tuple(pass(MaxReducer::build()))) || launched;
     launched = runMorphology(stream, invalid, read, write,
-                             make_tuple(MinReducer::build(), MaxReducer::build())) || launched;
+                             make_tuple(pass(MinReducer::build()), pass(MaxReducer::build()))) || launched;
     launched = runMorphology(stream, invalid, read, write,
-                             make_tuple(MaxReducer::build(), MinReducer::build())) || launched;
+                             make_tuple(pass(MaxReducer::build()), pass(MinReducer::build()))) || launched;
     launched = runMorphology(stream, invalid, read, write,
-                             make_tuple(MinReducer::build(), MaxReducer::build(),
-                              MinReducer::build())) || launched;
+                             make_tuple(pass(MinReducer::build()), pass(MaxReducer::build()),
+                              pass(MinReducer::build()))) || launched;
     stream.sync();
     const bool untouched = std::all_of(
         output.begin(), output.end(),
@@ -390,7 +422,7 @@ bool runMtErrors() {
                   PerThreadRead<ND::_2D, float>::build(hostPtr(input, details))
                     .then(ThrowOn13::build()),
                   makeWrite(hostPtr(output, details)),
-                  make_tuple(MinReducer::build(), MaxReducer::build()));
+                  make_tuple(pass(MinReducer::build()), pass(MaxReducer::build())));
     const bool loadThrew = syncThrowsOnce(stream);
     const bool untouched = std::all_of(
         output.begin(), output.end(),
@@ -402,18 +434,18 @@ bool runMtErrors() {
                      hostPtr(thirteens, details)),
                   ThrowOn13::build().then(PerThreadWrite<ND::_2D, float>::build(
                      hostPtr(output, details))),
-                  make_tuple(MinReducer::build()));
+                  make_tuple(pass(MinReducer::build())));
     const bool writeThrew = syncThrowsOnce(stream);
 
     std::vector<float> cpuResult;
     const bool cpuOk = runCpuCase("after-errors", details,
-                                  make_tuple(MaxReducer::build()), {false},
+                                  make_tuple(pass(MaxReducer::build())), {false},
                                   false, cpuResult);
     const std::vector<float> original = makeInput(details);
     std::vector<float> source = original;
     std::fill(output.begin(), output.end(), -777.f);
     runMorphology(stream, details, makeRead(hostPtr(source, details)),
-                  makeWrite(hostPtr(output, details)), make_tuple(MaxReducer::build()));
+                  makeWrite(hostPtr(output, details)), make_tuple(pass(MaxReducer::build())));
     stream.sync();
     if (!loadThrew || !untouched || !writeThrew) {
         std::printf("CPU_MULTITHREAD morphology errors: load threw=%d, "
@@ -586,8 +618,7 @@ bool runBatchedCase(const char* name, const Details& details,
     }
 
     Tensor<float> cpuOut(BATCH_W, BATCH_H, BATCH, 1, MemType::Host);
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, read, makeBatchWrite(cpuOut.ptr()), reducers);
+    execMorphology(hostStream(), details, read, makeBatchWrite(cpuOut.ptr()), reducers);
     const std::vector<float> cpuResult = tensorValues(cpuOut);
     bool ok = batchMatches("CPU", name, cpuResult, expected);
 
@@ -655,7 +686,7 @@ bool runCase(const char* name, const Details& details,
     return ok;
 }
 
-// Box blur (boxBlurReducers): PASSES passes of the mean of the window, each
+// Box blur (boxBlurPasses): PASSES passes of the mean of the window, each
 // replicating the border of the image it reads, through the same read
 // (2 x + 1) and write (x / 2) as the other cases; sums in double
 std::vector<float> boxOracle(const std::vector<float>& original,
@@ -707,8 +738,8 @@ bool boxMatches(const char* backend, const char* name,
     return true;
 }
 
-// The box blur on ParArch::CPU (MorphologyDPP with the reducers and the write
-// of boxBlurReducers), on CPU_MULTITHREAD (bit-identical to CPU) if
+// The box blur on ParArch::CPU (StencilDPP with the passes of boxBlurPasses
+// and the write), on CPU_MULTITHREAD (bit-identical to CPU) if
 // enabled, and on the GPU if compiled for it
 template <int PASSES>
 bool runBoxCase(const char* name, const Details& details) {
@@ -718,10 +749,9 @@ bool runBoxCase(const char* name, const Details& details) {
                   details.maskH, details.anchorX, details.anchorY, PASSES);
     std::vector<float> input = original;
     std::vector<float> cpuOut(input.size(), -777.f);
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, makeRead(hostPtr(input, details)),
+    execMorphology(hostStream(), details, makeRead(hostPtr(input, details)),
         makeWrite(hostPtr(cpuOut, details)),
-        boxBlurReducers<float, PASSES>(details));
+        boxBlurPasses<float, PASSES>(windowOf(details)));
     bool ok = boxMatches("CPU", name, cpuOut, expected);
 
 #ifdef FK_CPU_MULTITHREAD_ENABLED
@@ -729,7 +759,7 @@ bool runBoxCase(const char* name, const Details& details) {
     MTStream mtStream;
     const bool mtLaunched = runMorphology(mtStream, details, makeRead(hostPtr(input, details)),
                                           makeWrite(hostPtr(mtOut, details)),
-                                          boxBlurReducers<float, PASSES>(details));
+                                          boxBlurPasses<float, PASSES>(windowOf(details)));
     mtStream.sync();
     if (!mtLaunched) {
         std::printf("CPU_MULTITHREAD box %s executor rejected valid "
@@ -749,7 +779,7 @@ bool runBoxCase(const char* name, const Details& details) {
     Stream stream;
     gpuIn.upload(stream);
     const bool gpuLaunched = runMorphology(stream, details, makeRead(gpuIn), makeWrite(gpuOut),
-                                           boxBlurReducers<float, PASSES>(details));
+                                           boxBlurPasses<float, PASSES>(windowOf(details)));
     gpuOut.download(stream);
     stream.sync();
     if (!gpuLaunched) {
@@ -792,9 +822,8 @@ bool runBatchedBoxCase(const char* name, const Details& details) {
 
     const auto read = makeBatchRead(batchSourcePtr(source));
     Tensor<float> cpuOut(BATCH_W, BATCH_H, BATCH, 1, MemType::Host);
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, read, makeBatchWrite(cpuOut.ptr()),
-        boxBlurReducers<float, PASSES>(details));
+    execMorphology(hostStream(), details, read, makeBatchWrite(cpuOut.ptr()),
+        boxBlurPasses<float, PASSES>(windowOf(details)));
     const std::vector<float> cpuResult = tensorValues(cpuOut);
     bool ok = batchMatches("CPU", name, cpuResult, expected);
 
@@ -802,7 +831,7 @@ bool runBatchedBoxCase(const char* name, const Details& details) {
     Tensor<float> mtOut(BATCH_W, BATCH_H, BATCH, 1, MemType::Host);
     MTStream mtStream;
     const bool mtLaunched = runMorphology(mtStream, details, read, makeBatchWrite(mtOut.ptr()),
-                                          boxBlurReducers<float, PASSES>(details));
+                                          boxBlurPasses<float, PASSES>(windowOf(details)));
     mtStream.sync();
     if (!mtLaunched) {
         std::printf("CPU_MULTITHREAD batched box %s executor rejected valid "
@@ -824,7 +853,7 @@ bool runBatchedBoxCase(const char* name, const Details& details) {
     gpuSource.upload(stream);
     const bool gpuLaunched = runMorphology(stream, details, makeBatchRead(gpuSource.ptr()),
                                            makeBatchWrite(gpuOut.ptr()),
-                                           boxBlurReducers<float, PASSES>(details));
+                                           boxBlurPasses<float, PASSES>(windowOf(details)));
     gpuOut.download(stream);
     stream.sync();
     if (!gpuLaunched) {
@@ -850,10 +879,10 @@ bool runBoxInvalid() {
     MTStream mtStream;
     bool launched = runMorphology(mtStream, invalid, makeRead(hostPtr(input, invalid)),
                                   makeWrite(hostPtr(output, invalid)),
-                                  boxBlurReducers<float, 1>(invalid));
+                                  boxBlurPasses<float, 1>(windowOf(invalid)));
     launched = runMorphology(mtStream, invalid, makeRead(hostPtr(input, invalid)),
                              makeWrite(hostPtr(output, invalid)),
-                             boxBlurReducers<float, 2>(invalid)) || launched;
+                             boxBlurPasses<float, 2>(windowOf(invalid))) || launched;
     mtStream.sync();
     const bool untouched = std::all_of(
         output.begin(), output.end(),
@@ -868,7 +897,7 @@ bool runBoxInvalid() {
     Ptr2D<float> gpuOut(10, 10);
     Stream stream;
     if (runMorphology(stream, invalid, makeRead(gpuIn), makeWrite(gpuOut),
-                      boxBlurReducers<float, 1>(invalid))) {
+                      boxBlurPasses<float, 1>(windowOf(invalid)))) {
         std::printf("GPU invalid box details accepted\n");
         ok = false;
     }
@@ -882,7 +911,6 @@ bool runBoxInvalid() {
 // 3x3 box in two passes against a double oracle within 1e-12, relative (a
 // float scale is off by about 1e-8)
 bool runBoxDouble() {
-    using DoubleDetails = MorphologyDPPDetails<double, 16, 8, 7, 7>;
     const DoubleDetails details{23, 13, 3, 3, 1, 1};
     std::vector<double> input(static_cast<size_t>(details.width * details.height));
     for (int y = 0; y < details.height; ++y)
@@ -927,10 +955,9 @@ bool runBoxDouble() {
     const RawPtr<ND::_2D, double> outPtr{
         cpuOut.data(),
         PtrDims<ND::_2D>(width, height, width * sizeof(double))};
-    executeOperations<MorphologyDPP<ParArch::CPU, DoubleDetails>>(
-        hostStream(), details, PerThreadRead<ND::_2D, double>::build(inPtr),
+    execMorphology(hostStream(), details, PerThreadRead<ND::_2D, double>::build(inPtr),
         PerThreadWrite<ND::_2D, double>::build(outPtr),
-        boxBlurReducers<double, 2>(details));
+        boxBlurPasses<double, 2>(windowOf(details)));
     bool ok = closeEnough("CPU", cpuOut);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
     std::vector<double> mtOut(input.size(), -777.);
@@ -940,7 +967,7 @@ bool runBoxDouble() {
     const bool mtLaunched = runMorphology(mtStream, details,
                                           PerThreadRead<ND::_2D, double>::build(inPtr),
                                           PerThreadWrite<ND::_2D, double>::build(mtPtr),
-                                          boxBlurReducers<double, 2>(details));
+                                          boxBlurPasses<double, 2>(windowOf(details)));
     mtStream.sync();
     if (!mtLaunched) {
         std::printf("CPU_MULTITHREAD box double executor rejected valid "
@@ -961,7 +988,7 @@ bool runBoxDouble() {
     const bool launched = runMorphology(stream, details,
                                         PerThreadRead<ND::_2D, double>::build(gpuIn.ptr()),
                                         PerThreadWrite<ND::_2D, double>::build(gpuOut.ptr()),
-                                        boxBlurReducers<double, 2>(details));
+                                        boxBlurPasses<double, 2>(windowOf(details)));
     gpuOut.download(stream);
     stream.sync();
     if (!launched) {
@@ -979,18 +1006,17 @@ bool runBoxDouble() {
 }
 
 static_assert(std::is_same_v<
-    decltype(boxBlurReducers<float, 2>(Details{})),
-    Tuple<MorphologyPass<decltype(Add<float, float, float, UnaryType>::build()),
-                         decltype(Mul<float>::build(1.f))>,
-          MorphologyPass<decltype(Add<float, float, float, UnaryType>::build()),
-                         decltype(Mul<float>::build(1.f))>>>);
+    decltype(boxBlurPasses<float, 2>(Window{})),
+    Tuple<Tuple<decltype(Cast<float, float>::build()), decltype(Add<float, float, float, UnaryType>::build()),
+                decltype(Mul<float>::build(1.f))>,
+          Tuple<decltype(Cast<float, float>::build()), decltype(Add<float, float, float, UnaryType>::build()),
+                decltype(Mul<float>::build(1.f))>>>);
 
 // The box blur of a vector type (float3: make_set for the factor, per channel
 // sums), 5x5 in two passes, against a double oracle of each channel within
 // 1e-5, relative, on ParArch::CPU, CPU_MULTITHREAD (bit-identical to CPU)
 // and the GPU
 bool runBoxVector() {
-    using VectorDetails = MorphologyDPPDetails<float3, 16, 8, 7, 7>;
     const VectorDetails details{23, 13, 5, 5, 2, 2};
     const auto width = static_cast<uint>(details.width);
     const auto height = static_cast<uint>(details.height);
@@ -1041,10 +1067,9 @@ bool runBoxVector() {
         return RawPtr<ND::_2D, float3>{data.data(), PtrDims<ND::_2D>(width, height, width * sizeof(float3))};
     };
     std::vector<float3> cpuOut(pixels);
-    executeOperations<MorphologyDPP<ParArch::CPU, VectorDetails>>(
-        hostStream(), details, PerThreadRead<ND::_2D, float3>::build(ptrOf(input)),
+    execMorphology(hostStream(), details, PerThreadRead<ND::_2D, float3>::build(ptrOf(input)),
         PerThreadWrite<ND::_2D, float3>::build(ptrOf(cpuOut)),
-        boxBlurReducers<float3, 2>(details));
+        boxBlurPasses<float3, 2>(windowOf(details)));
     bool ok = close("CPU", cpuOut);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
     std::vector<float3> mtOut(pixels);
@@ -1052,7 +1077,7 @@ bool runBoxVector() {
     const bool mtLaunched = runMorphology(mtStream, details,
                                           PerThreadRead<ND::_2D, float3>::build(ptrOf(input)),
                                           PerThreadWrite<ND::_2D, float3>::build(ptrOf(mtOut)),
-                                          boxBlurReducers<float3, 2>(details));
+                                          boxBlurPasses<float3, 2>(windowOf(details)));
     mtStream.sync();
     if (!mtLaunched || std::memcmp(mtOut.data(), cpuOut.data(), pixels * sizeof(float3)) != 0) {
         std::printf("CPU_MULTITHREAD box float3 differs from ParArch::CPU (launched %d)\n", mtLaunched);
@@ -1069,7 +1094,7 @@ bool runBoxVector() {
     const bool launched = runMorphology(stream, details,
                                         PerThreadRead<ND::_2D, float3>::build(gpuIn.ptr()),
                                         PerThreadWrite<ND::_2D, float3>::build(gpuOut.ptr()),
-                                        boxBlurReducers<float3, 2>(details));
+                                        boxBlurPasses<float3, 2>(windowOf(details)));
     gpuOut.download(stream);
     stream.sync();
     if (!launched) {
@@ -1085,7 +1110,7 @@ bool runBoxVector() {
     return ok;
 }
 
-// Runs reducers (MorphologyPasses and plain reducers) with MorphologyDPP on
+// Runs passes (with finalizers and without) with StencilDPP on
 // ParArch::CPU, and through executeOperations on CPU_MULTITHREAD
 // (bit-identical to CPU) and the GPU, against expected
 template <typename Reducers>
@@ -1094,8 +1119,7 @@ bool runPassCase(const char* name, const Details& details,
     const std::vector<float> original = makeInput(details);
     std::vector<float> input = original;
     std::vector<float> cpuOut(input.size(), -777.f);
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, makeRead(hostPtr(input, details)),
+    execMorphology(hostStream(), details, makeRead(hostPtr(input, details)),
         makeWrite(hostPtr(cpuOut, details)), reducers);
     bool ok = matchesOracle("CPU", name, cpuOut, expected);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
@@ -1148,7 +1172,7 @@ std::vector<float> window3x3(const std::vector<float>& source, const int width,
 }
 
 // |x| (as std::fabs, up to the sign of a zero): the Unary finalizer of a
-// MorphologyPass case
+// pass with a finalizer
 struct AbsValue {
 private:
     using SelfType = AbsValue;
@@ -1161,7 +1185,7 @@ public:
     }
 };
 
-// MorphologyPasses next to plain reducers: an opening whose first pass has a
+// Passes with finalizers next to passes without: an opening whose first pass has a
 // finalizer, Binary (x2: the maximum commutes with it, so the result is
 // twice the opening) or Unary (Abs: |erosion|, then the dilation)
 bool runFinalizerCases() {
@@ -1171,8 +1195,8 @@ bool runFinalizerCases() {
     for (float& v : doubled) v *= 2.f;
     bool ok = runPassCase(
         "open-first-pass-x2", details,
-        make_tuple(makeMorphologyPass(MinReducer::build(), Mul<float>::build(2.f)),
-                   MaxReducer::build()),
+        make_tuple(pass(MinReducer::build(), Mul<float>::build(2.f)),
+                   pass(MaxReducer::build())),
         doubled);
 
     std::vector<float> read(original.size());
@@ -1183,8 +1207,8 @@ bool runFinalizerCases() {
     for (float& v : absOpened) v *= 0.5f;
     ok = runPassCase(
         "open-first-pass-abs", details,
-        make_tuple(makeMorphologyPass(MinReducer::build(), AbsValue::build()),
-                   MaxReducer::build()),
+        make_tuple(pass(MinReducer::build(), AbsValue::build()),
+                   pass(MaxReducer::build())),
         absOpened) && ok;
     return ok;
 }
@@ -1209,17 +1233,16 @@ bool runBoxNoOverflow() {
         return true;
     };
     std::vector<float> cpuOut(input.size(), -777.f);
-    executeOperations<MorphologyDPP<ParArch::CPU, Details>>(
-        hostStream(), details, read,
+    execMorphology(hostStream(), details, read,
         PerThreadWrite<ND::_2D, float>::build(hostPtr(cpuOut, details)),
-        boxBlurReducers<float, 4>(details));
+        boxBlurPasses<float, 4>(windowOf(details)));
     bool ok = exact("CPU", cpuOut);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
     std::vector<float> mtOut(input.size(), -777.f);
     MTStream mtStream;
     runMorphology(mtStream, details, read,
                   PerThreadWrite<ND::_2D, float>::build(hostPtr(mtOut, details)),
-                  boxBlurReducers<float, 4>(details));
+                  boxBlurPasses<float, 4>(windowOf(details)));
     mtStream.sync();
     ok = exact("CPU_MULTITHREAD", mtOut) && ok;
 #endif
@@ -1232,7 +1255,7 @@ bool runBoxNoOverflow() {
     gpuIn.upload(stream);
     runMorphology(stream, details, PerThreadRead<ND::_2D, float>::build(gpuIn.ptr()),
                   PerThreadWrite<ND::_2D, float>::build(gpuOut.ptr()),
-                  boxBlurReducers<float, 4>(details));
+                  boxBlurPasses<float, 4>(windowOf(details)));
     gpuOut.download(stream);
     stream.sync();
     std::vector<float> got(input.size());
@@ -1248,8 +1271,8 @@ bool runBoxNoOverflow() {
 
 int launch_impl() {
     using namespace fk;
-    const auto minOp = MinReducer::build();
-    const auto maxOp = MaxReducer::build();
+    const auto minOp = pass(MinReducer::build());
+    const auto maxOp = pass(MaxReducer::build());
     bool ok = true;
     ok = runCase("erode-3x3", Details{37, 19, 3, 3, 1, 1},
                  make_tuple(minOp), {true}) && ok;
@@ -1305,13 +1328,23 @@ int launch_impl() {
     ok = runMtErrors() && ok;
 #endif
 
-    if (Details::valid(Details{10, 10, 9, 3, 4, 1}) ||
-        Details::valid(Details{10, 10, 3, 3, 3, 1}) ||
-        Details::valid(Details{0, 10, 3, 3, 1, 1})) {
+    if (Window::valid(windowOf(Details{10, 10, 9, 3, 4, 1})) ||
+        Window::valid(windowOf(Details{10, 10, 3, 3, 3, 1}))) {
         std::printf("invalid morphology details accepted\n");
         ok = false;
     }
-    if (ok) std::printf("MorphologyDPP 1-4 pass contracts and box blur: PASS\n");
+    {
+        // The sizes come from the read: an image without pixels (MorphologyDPPDetails' width 0) is rejected
+        std::vector<float> empty(1, 1.f);
+        std::vector<float> output(1, -777.f);
+        const Details none{0, 10, 3, 3, 1, 1};
+        if (runMorphology(hostStream(), none, makeRead(hostPtr(empty, none)), makeWrite(hostPtr(output, none)),
+                          make_tuple(minOp)) || output[0] != -777.f) {
+            std::printf("an empty image read was accepted\n");
+            ok = false;
+        }
+    }
+    if (ok) std::printf("StencilDPP morphology 1-4 pass contracts and box blur: PASS\n");
     return ok ? 0 : -1;
 }
 

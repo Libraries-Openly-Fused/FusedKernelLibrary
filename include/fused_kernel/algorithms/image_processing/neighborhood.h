@@ -23,7 +23,7 @@
 
 namespace fk {
 
-// What the neighbourhood DPPs (LinearFilterDPP, MedianFilterDPP) take from
+// What the neighbourhood DPPs (StencilDPP, MedianFilterDPP) take from
 // their IOps. None of it is an operation: the images, their number and their
 // sizes come from the image read, and the planes of the output from the
 // write, so any read and write can be used, batched or not.
