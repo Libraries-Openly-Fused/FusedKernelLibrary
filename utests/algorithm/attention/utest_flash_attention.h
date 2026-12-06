@@ -17,7 +17,9 @@
 #include <tests/main.h>
 
 #include <fused_kernel/algorithms/attention/flash_attention.h>
+#include <fused_kernel/algorithms/attention/attention_operations.h>
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
+#include <fused_kernel/algorithms/basic_ops/memory_operations.h>
 
 #include <cmath>
 #include <iostream>
@@ -26,6 +28,11 @@
 #include <vector>
 
 using namespace fk;
+
+/* FlashAttentionDPP (SIMT) receives every operation on the data as an IOp: the reads of Q, K and V, the two products, the
+ * steps of the online softmax and the write. The tests below give it the IOps of the usual attention
+ * (attention_operations.h) and check it against a double-precision CPU oracle; testCustom gives it another product and
+ * another write. */
 
 // double-precision CPU oracle: O = softmax(scale * Q K^T [causal]) V
 static void cpuAttention(const std::vector<double>& q, const std::vector<double>& k,
@@ -61,12 +68,30 @@ static void cpuAttention(const std::vector<double>& q, const std::vector<double>
 static int failures = 0;
 
 static void report(const char* name, const double maxErr, const double tol) {
-    if (maxErr > tol) {
+    if (!(maxErr <= tol)) {   // also fails on NaN
         std::cout << "FAIL " << name << ": maxErr=" << maxErr << " tol=" << tol << std::endl;
         ++failures;
     } else {
         std::cout << "Running test " << name << ": Success!! (maxErr=" << maxErr << ")" << std::endl;
     }
+}
+
+// The usual attention on FlashAttentionDPP: o = softmax(scale * q k^T [causal]) v with scale = rsqrt(HEAD_DIM), every
+// output through finalOp (the factor of its row, then an epilogue if one is fused) and written as float to o
+template <int HEAD_DIM, typename QRead, typename KRead, typename VRead, typename Final>
+static void attention(Stream& stream, const QRead& qRead, const KRead& kRead, const VRead& vRead, float* o, const int bh,
+                      const int seqQ, const int seqK, const bool causal, const Final& finalOp) {
+    const auto products = make_tuple(MulAccumulate::build(), MulAccumulate::build());
+    const auto softmax = make_tuple(AttentionInit::build(), ScaleScore::build(rsqrtf(static_cast<float>(HEAD_DIM))),
+                                    AttnMax::build(), ExpDifference::build(), ExpDifference::build(),
+                                    Add<float, float, float, UnaryType>::build(), Mul<float, float, float, UnaryType>::build(),
+                                    InvSum::build(), finalOp);
+    const auto output = PerThreadWrite<ND::_3D, float>::build(
+        RawPtr<ND::_3D, float>{o, PtrDims<ND::_3D>(HEAD_DIM, seqQ, bh, 1, HEAD_DIM * sizeof(float))});
+    using DPP = FlashAttentionDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QRead, KRead, VRead, std::decay_t<decltype(products)>,
+                                  std::decay_t<decltype(softmax)>, std::decay_t<decltype(output)>>;
+    executeOperations<DPP>(stream, FlashAttentionDetails{bh, seqQ, seqK, causal}, qRead, kRead, vRead, products,
+                           softmax, output);
 }
 
 template <int HEAD_DIM>
@@ -96,9 +121,8 @@ static void testDense(const char* name, const int bh, const int seqQ, const int 
     const auto qRead = makeAttentionRead(q, bh, seqQ, HEAD_DIM);
     const auto kRead = makeAttentionRead(k, bh, seqK, HEAD_DIM);
     const auto vRead = makeAttentionRead(v, bh, seqK, HEAD_DIM);
-    executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, std::decay_t<decltype(qRead)>,
-                                        std::decay_t<decltype(kRead)>, std::decay_t<decltype(vRead)>>>(
-        stream, qRead, kRead, vRead, o, bh, seqQ, seqK, causal);
+    attention<HEAD_DIM>(stream, qRead, kRead, vRead, o, bh, seqQ, seqK, causal,
+                        Mul<float, float, float, UnaryType>::build());
     stream.sync();
 
     std::vector<float> got(nQ);
@@ -106,7 +130,8 @@ static void testDense(const char* name, const int bh, const int seqQ, const int 
     cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(o);
 
     double maxErr = 0.0;
-    for (size_t i = 0; i < nQ; ++i) maxErr = std::max(maxErr, std::abs((double)got[i] - dref[i]));
+    for (size_t i = 0; i < nQ; ++i)
+        maxErr = std::max(maxErr, std::isnan(got[i]) ? 1e300 : std::abs((double)got[i] - dref[i]));
     report(name, maxErr, tol);
 }
 
@@ -156,9 +181,8 @@ static void testInt8KV(const char* name, const int bh, const int seqQ, const int
     const auto qRead = makeAttentionRead(q, bh, seqQ, HEAD_DIM);
     const auto kRead = makeInt8KVRead(dk8, dkS, bh, seqK, HEAD_DIM);
     const auto vRead = makeInt8KVRead(dv8, dvS, bh, seqK, HEAD_DIM);
-    executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, std::decay_t<decltype(qRead)>,
-                                        std::decay_t<decltype(kRead)>, std::decay_t<decltype(vRead)>>>(
-        stream, qRead, kRead, vRead, o, bh, seqQ, seqK, causal);
+    attention<HEAD_DIM>(stream, qRead, kRead, vRead, o, bh, seqQ, seqK, causal,
+                        Mul<float, float, float, UnaryType>::build());
     stream.sync();
 
     std::vector<float> got(nQ);
@@ -166,13 +190,14 @@ static void testInt8KV(const char* name, const int bh, const int seqQ, const int
     cudaFree(q); cudaFree(o); cudaFree(dk8); cudaFree(dv8); cudaFree(dkS); cudaFree(dvS);
 
     double maxErr = 0.0;
-    for (size_t i = 0; i < nQ; ++i) maxErr = std::max(maxErr, std::abs((double)got[i] - dref[i]));
+    for (size_t i = 0; i < nQ; ++i)
+        maxErr = std::max(maxErr, std::isnan(got[i]) ? 1e300 : std::abs((double)got[i] - dref[i]));
     report(name, maxErr, tol);
 }
 
 static void testFusedEpilogue() {
-    // attention output | Mul(2) | Add(0.5) fused in-register: compare against
-    // dense run + host-applied epilogue (proves the chain ran inside).
+    // attention output | Mul(2) | Add(0.5) fused in-register after the final IOp: compare against the run without it +
+    // the epilogue on the host (proves the chain ran inside).
     constexpr int HEAD_DIM = 32, BH = 2, SQ = 16, SK = 16;
     std::mt19937 rng(99);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
@@ -195,15 +220,10 @@ static void testFusedEpilogue() {
     const auto qRead = makeAttentionRead(q, BH, SQ, HEAD_DIM);
     const auto kRead = makeAttentionRead(k, BH, SK, HEAD_DIM);
     const auto vRead = makeAttentionRead(v, BH, SK, HEAD_DIM);
-    using QRead = std::decay_t<decltype(qRead)>;
-    using KRead = std::decay_t<decltype(kRead)>;
-    using VRead = std::decay_t<decltype(vRead)>;
-    executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, QRead, KRead, VRead>>(
-        stream, qRead, kRead, vRead, o1, BH, SQ, SK, false);
-    const auto epilogue = Mul<float>::build(2.f).then(Add<float>::build(0.5f));
-    executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, QRead, KRead, VRead,
-                                        std::decay_t<decltype(epilogue)>, 32, 4>>(
-        stream, qRead, kRead, vRead, o2, BH, SQ, SK, false, -1.f, epilogue);
+    attention<HEAD_DIM>(stream, qRead, kRead, vRead, o1, BH, SQ, SK, false, Mul<float, float, float, UnaryType>::build());
+    attention<HEAD_DIM>(stream, qRead, kRead, vRead, o2, BH, SQ, SK, false,
+                        Mul<float, float, float, UnaryType>::build().then(Mul<float>::build(2.f))
+                                                                    .then(Add<float>::build(0.5f)));
     stream.sync();
 
     std::vector<float> g1(n), g2(n);
@@ -214,7 +234,7 @@ static void testFusedEpilogue() {
     double maxErr = 0.0;
     for (size_t i = 0; i < n; ++i)
         maxErr = std::max(maxErr, std::abs((double)g2[i] - ((double)g1[i] * 2.0 + 0.5)));
-    report("FlashAttention fused epilogue Mul(2).then(Add(0.5))", maxErr, 1e-6);
+    report("FlashAttention fused epilogue final.then(Mul(2)).then(Add(0.5))", maxErr, 1e-6);
 }
 
 static void testFusedPrologue() {
@@ -253,9 +273,7 @@ static void testFusedPrologue() {
                               .then(Mul<float>::build(2.f));
         const auto kIOp = makeAttentionRead(k, BH, SK, HEAD_DIM);
         const auto vIOp = makeAttentionRead(v, BH, SK, HEAD_DIM);
-        executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, std::decay_t<decltype(qIOp)>,
-                                            std::decay_t<decltype(kIOp)>, std::decay_t<decltype(vIOp)>>>(
-            stream, qIOp, kIOp, vIOp, o, BH, SQ, SK, false);
+        attention<HEAD_DIM>(stream, qIOp, kIOp, vIOp, o, BH, SQ, SK, false, Mul<float, float, float, UnaryType>::build());
         stream.sync();
         std::vector<float> got(nQ);
         gpuErrchk(cudaMemcpy(got.data(), o, nQ * sizeof(float), cudaMemcpyDeviceToHost));
@@ -274,9 +292,7 @@ static void testFusedPrologue() {
         const auto vIOp = makeAttentionRead(v, BH, SK, HEAD_DIM)
                               .then(Mul<float>::build(3.f))
                               .then(Add<float>::build(1.f));
-        executeOperations<FlashAttentionDPP<ParArch::GPU_NVIDIA, float, HEAD_DIM, std::decay_t<decltype(qIOp)>,
-                                            std::decay_t<decltype(kIOp)>, std::decay_t<decltype(vIOp)>>>(
-            stream, qIOp, kIOp, vIOp, o, BH, SQ, SK, false);
+        attention<HEAD_DIM>(stream, qIOp, kIOp, vIOp, o, BH, SQ, SK, false, Mul<float, float, float, UnaryType>::build());
         stream.sync();
         std::vector<float> got(nQ);
         gpuErrchk(cudaMemcpy(got.data(), o, nQ * sizeof(float), cudaMemcpyDeviceToHost));
@@ -291,6 +307,103 @@ static void testFusedPrologue() {
     cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(o);
 }
 
+// A product that a user writes: acc + a * b with one fmaf (the contraction the compiler may or may not make, made here)
+struct FmaAccumulate {
+private:
+    using SelfType = FmaAccumulate;
+public:
+    FK_STATIC_STRUCT(FmaAccumulate, SelfType)
+    using Parent = UnaryOperation<Tuple<float, float, float>, float, FmaAccumulate>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+        return fmaf(get<0>(input), get<1>(input), get<2>(input));
+    }
+};
+
+// A write that a user writes: the output in (batch, sequence, heads, HEAD_DIM) order (BSHD), from the DPP's (batch *
+// heads, sequence, HEAD_DIM) points: element x of row y of plane z = b * heads + h
+struct BshdWriteParams {
+    float* data;
+    int heads;
+    int seq;
+    int headDim;
+    int planes;
+};
+struct BshdWrite {
+private:
+    using SelfType = BshdWrite;
+public:
+    FK_STATIC_STRUCT(BshdWrite, SelfType)
+    using Parent = WriteOperation<float, BshdWriteParams, float, TF::DISABLED, BshdWrite>;
+    DECLARE_WRITE_PARENT
+    FK_HOST_DEVICE_FUSE void exec(const Point thread, const InputType input, const ParamsType& params) {
+        const int b = thread.z / params.heads, h = thread.z % params.heads;
+        params.data[(((long)b * params.seq + thread.y) * params.heads + h) * params.headDim + thread.x] = input;
+    }
+    FK_HOST_DEVICE_FUSE uint num_elems_x(const Point, const OperationDataType& opData) {
+        return static_cast<uint>(opData.params.headDim);
+    }
+    FK_HOST_DEVICE_FUSE uint num_elems_y(const Point, const OperationDataType& opData) {
+        return static_cast<uint>(opData.params.seq);
+    }
+    FK_HOST_DEVICE_FUSE uint num_elems_z(const Point, const OperationDataType& opData) {
+        return static_cast<uint>(opData.params.planes);
+    }
+};
+
+static void testCustom() {
+    // Another product (FmaAccumulate) for both products, and another write (BshdWrite): the output in BSHD order against the
+    // oracle, causal, 2 batches of 3 heads
+    constexpr int HEAD_DIM = 64, B = 2, H = 3, BH = B * H, S = 40;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    const size_t n = (size_t)BH * S * HEAD_DIM;
+    std::vector<float> hq(n), hk(n), hv(n);
+    std::vector<double> dq(n), dk(n), dv(n), dref;
+    for (size_t i = 0; i < n; ++i) { hq[i] = dist(rng); dq[i] = hq[i]; }
+    for (size_t i = 0; i < n; ++i) { hk[i] = dist(rng); dk[i] = hk[i]; }
+    for (size_t i = 0; i < n; ++i) { hv[i] = dist(rng); dv[i] = hv[i]; }
+    cpuAttention(dq, dk, dv, dref, BH, S, S, HEAD_DIM, 1.0 / std::sqrt((double)HEAD_DIM), true);
+    float *q, *k, *v, *o;
+    gpuErrchk(cudaMalloc(&q, n * sizeof(float)));
+    gpuErrchk(cudaMalloc(&k, n * sizeof(float)));
+    gpuErrchk(cudaMalloc(&v, n * sizeof(float)));
+    gpuErrchk(cudaMalloc(&o, n * sizeof(float)));
+    gpuErrchk(cudaMemset(o, 0xff, n * sizeof(float)));
+    gpuErrchk(cudaMemcpy(q, hq.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(k, hk.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(v, hv.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+
+    Stream stream;
+    const auto qRead = makeAttentionRead(q, BH, S, HEAD_DIM);
+    const auto kRead = makeAttentionRead(k, BH, S, HEAD_DIM);
+    const auto vRead = makeAttentionRead(v, BH, S, HEAD_DIM);
+    const auto products = make_tuple(FmaAccumulate::build(), FmaAccumulate::build());
+    const auto softmax = make_tuple(AttentionInit::build(), ScaleScore::build(rsqrtf(static_cast<float>(HEAD_DIM))),
+                                    AttnMax::build(), ExpDifference::build(), ExpDifference::build(),
+                                    Add<float, float, float, UnaryType>::build(), Mul<float, float, float, UnaryType>::build(),
+                                    InvSum::build(), Mul<float, float, float, UnaryType>::build());
+    const auto output = BshdWrite::build(BshdWriteParams{o, H, S, HEAD_DIM, BH});
+    using R = std::decay_t<decltype(qRead)>;
+    using DPP = FlashAttentionDPP<ParArch::GPU_NVIDIA, HEAD_DIM, R, R, R, std::decay_t<decltype(products)>,
+                                  std::decay_t<decltype(softmax)>, std::decay_t<decltype(output)>>;
+    executeOperations<DPP>(stream, FlashAttentionDetails{BH, S, S, true}, qRead, kRead, vRead, products, softmax, output);
+    stream.sync();
+    std::vector<float> got(n);
+    gpuErrchk(cudaMemcpy(got.data(), o, n * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(o);
+    double maxErr = 0.0;
+    for (int b = 0; b < B; ++b)
+        for (int h = 0; h < H; ++h)
+            for (int s = 0; s < S; ++s)
+                for (int d = 0; d < HEAD_DIM; ++d) {
+                    const double ref = dref[(((size_t)(b * H + h)) * S + s) * HEAD_DIM + d];
+                    const float g = got[(((size_t)b * S + s) * H + h) * HEAD_DIM + d];
+                    maxErr = std::max(maxErr, std::isnan(g) ? 1e300 : std::abs((double)g - ref));
+                }
+    report("FlashAttention custom product (fmaf) and custom write (BSHD), causal", maxErr, 5e-6);
+}
+
 int launch() {
     testDense<64>("FA dense d64 b2 s64 causal", 2, 64, 64, true, 5e-6, 1);
     testDense<64>("FA dense d64 ragged s67/s131", 2, 67, 131, false, 5e-6, 2);
@@ -300,6 +413,7 @@ int launch() {
     testInt8KV<64>("FA int8-KV d64 ragged s50/s100", 2, 50, 100, false, 5e-6, 6);
     testFusedEpilogue();
     testFusedPrologue();
+    testCustom();
     if (failures == 0) { return 0; }
     std::cout << failures << " attention test(s) FAILED" << std::endl;
     return -1;

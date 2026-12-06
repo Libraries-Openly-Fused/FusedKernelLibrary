@@ -28,6 +28,7 @@ foreach(DIR ${LIST_DIRS})
     discover_tests(${DIR})    
 endforeach()
 
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/algorithm/attention/utest_flash_attention_check)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/algorithm/image_processing/utest_saturate)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/algorithm/image_processing/utest_stencil_dpp_check)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/core/utils/utest_cuda_vector_utils)
