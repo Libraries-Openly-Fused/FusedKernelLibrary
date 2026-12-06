@@ -817,7 +817,7 @@ namespace fk {
             // The first chunk of every plane, and the values of the chunks, plane after plane
             const auto firsts = std::make_shared<const std::vector<size_t>>(CPUDPP::chunkFirsts(details, readIOp));
             const auto partials = std::make_shared<std::vector<PartialType>>(firsts->back());
-            // The reductions are captured with an init-capture, a copy that is not const (as MorphologyDPP does):
+            // The reductions are captured with an init-capture, a copy that is not const (as StencilDPP does):
             // a plain capture of the const reference would be a const member, and a const Tuple of one element could
             // not be moved before the constructor of fk::Tuple was constrained (tuple.h)
             cpu_multithread::enqueueChunks(firsts->back(),

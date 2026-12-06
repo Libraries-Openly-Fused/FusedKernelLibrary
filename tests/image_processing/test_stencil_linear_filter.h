@@ -16,7 +16,8 @@
 
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
 #include <fused_kernel/algorithms/basic_ops/memory_operations.h>
-#include <fused_kernel/algorithms/image_processing/linear_filter.h>
+#include <fused_kernel/algorithms/basic_ops/cast.h>
+#include <fused_kernel/algorithms/image_processing/stencil.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +30,9 @@ namespace fk {
 
 namespace {
 
-using Details = LinearFilterDPPDetails<float, 16, 8, 7, 7>;
+// The linear filter of StencilDPP (it replaced LinearFilterDPP): a window with weights, one pass of
+// (multiply, accumulate, Cast<float, float>)
+using Details = StencilDPPDetails<StencilWeights::READ, 16, 8, 7, 7>;
 using MulIOp = decltype(Mul<float, float, float, UnaryType>::build());
 using AddIOp = decltype(Add<float, float, float, UnaryType>::build());
 using SubIOp = decltype(Sub<float, float, float, UnaryType>::build());
@@ -47,12 +50,16 @@ bool throwsInvalidArgument(const Run& run) {
     return false;
 }
 
-// The arguments after the details of a box filter of the image read: the coefficient read is a constant
-// 1 / (kernelWidth * kernelHeight), multiplied by the image values and accumulated with Add
-template <typename ImageRead>
-auto boxFilterReads(const Details& details, const ImageRead& image) {
-    return make_tuple(image, ConstantFilterRead<float>::build(
-        1.f / static_cast<float>(details.kernelWidth * details.kernelHeight)));
+// The weights of a box filter: a constant 1 / (windowWidth * windowHeight), multiplied by the image values and
+// accumulated with Add
+inline auto boxFilterWeights(const Details& details) {
+    return ConstantFilterRead<float>::build(1.f / static_cast<float>(details.windowWidth * details.windowHeight));
+}
+
+// The one pass of a linear filter: multiply, accumulate, and the identity as the FinalIOp
+template <typename Multiply, typename Accumulate>
+auto filterPasses(const Multiply& multiply, const Accumulate& accumulate) {
+    return make_tuple(make_tuple(multiply, accumulate, Cast<float, float>::build()));
 }
 
 float inputValue(const int x, const int y) {
@@ -92,9 +99,11 @@ std::vector<float> oracle(const std::vector<float>& input,
     std::vector<float> output(width * height);
     for (int oy = 0; oy < height; ++oy) {
         for (int ox = 0; ox < width; ++ox) {
+            // No neutral element: the first product starts the accumulator
             float accumulator = 0.f;
-            for (int ky = 0; ky < details.kernelHeight; ++ky) {
-                for (int kx = 0; kx < details.kernelWidth; ++kx) {
+            bool first = true;
+            for (int ky = 0; ky < details.windowHeight; ++ky) {
+                for (int kx = 0; kx < details.windowWidth; ++kx) {
                     int sx = ox + kx - details.anchorX;
                     int sy = oy + ky - details.anchorY;
                     sx = sx < 0 ? 0 : (sx >= width
@@ -102,13 +111,15 @@ std::vector<float> oracle(const std::vector<float>& input,
                     sy = sy < 0 ? 0 : (sy >= height
                         ? height - 1 : sy);
                     float image = input[sy * width + sx];
-                    float coeff = kernel[ky * details.kernelWidth + kx];
+                    float coeff = kernel[ky * details.windowWidth + kx];
                     if (fused) image = image * 2.f + 1.f;
                     if (fusedKernel) coeff *= 0.5f;
                     const float product = arithmetic == Arithmetic::MUTATE_MUL_TO_ADD
                         ? image + coeff : image * coeff;
-                    accumulator = arithmetic == Arithmetic::MUTATE_ADD_TO_SUB
-                        ? accumulator - product : accumulator + product;
+                    accumulator = first ? product
+                        : (arithmetic == Arithmetic::MUTATE_ADD_TO_SUB
+                            ? accumulator - product : accumulator + product);
+                    first = false;
                 }
             }
             output[oy * width + ox] =
@@ -156,12 +167,12 @@ bool runCpu(const Details& details, const ImageRead& image,
             const Accumulate& accumulate, const Write& write,
             std::vector<float>& output, const char* label) {
     Stream_<ParArch::CPU> cpuStream;
-    executeOperations<LinearFilterDPP<ParArch::CPU, Details>>(
-        cpuStream, details, make_tuple(image, kernel), multiply, accumulate, write);
+    executeOperations<StencilDPP<ParArch::CPU, Details>>(
+        cpuStream, details, image, kernel, filterPasses(multiply, accumulate), write);
 #ifdef FK_CPU_MULTITHREAD_ENABLED
     return sameAsCpu(output, [&](Stream_<ParArch::CPU_MULTITHREAD>& stream) {
-        executeOperations<LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>>(
-            stream, details, make_tuple(image, kernel), multiply, accumulate, write);
+        executeOperations<StencilDPP<ParArch::CPU_MULTITHREAD, Details>>(
+            stream, details, image, kernel, filterPasses(multiply, accumulate), write);
     }, label);
 #else
     (void)output;
@@ -238,10 +249,10 @@ bool runCase(const int width, const int height,
         // must give the same bits too
         const auto launchBox =
             [&](Stream_<ParArch::CPU_MULTITHREAD>& stream) {
-                executeOperations<LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>>(
-                    stream, details, boxFilterReads(details, imageBase),
-                    Mul<float, float, float, UnaryType>::build(),
-                    Add<float, float, float, UnaryType>::build(), writeBase);
+                executeOperations<StencilDPP<ParArch::CPU_MULTITHREAD, Details>>(
+                    stream, details, imageBase, boxFilterWeights(details),
+                    filterPasses(Mul<float, float, float, UnaryType>::build(),
+                                 Add<float, float, float, UnaryType>::build()), writeBase);
             };
         if (!sameAsCpu(cpuOutput, launchBox, label)) return false;
     }
@@ -267,13 +278,12 @@ bool runCase(const int width, const int height,
         PerThreadRead<ND::_2D, float>::build(gpuKernel);
     const auto gpuWriteBase =
         PerThreadWrite<ND::_2D, float>::build(gpuOutput);
-    using GpuDPP = LinearFilterDPP<defaultParArch, Details>;
+    using GpuDPP = StencilDPP<defaultParArch, Details>;
     if (box && !fused && !fusedKernel &&
         arithmetic == Arithmetic::NORMAL) {
-        executeOperations<GpuDPP>(stream, details,
-            boxFilterReads(details, gpuImageBase),
-            Mul<float, float, float, UnaryType>::build(),
-            Add<float, float, float, UnaryType>::build(), gpuWriteBase);
+        executeOperations<GpuDPP>(stream, details, gpuImageBase, boxFilterWeights(details),
+            filterPasses(Mul<float, float, float, UnaryType>::build(),
+                         Add<float, float, float, UnaryType>::build()), gpuWriteBase);
     } else if (fused) {
         const auto imageRead = gpuImageBase.then(Mul<float>::build(2.f))
                                            .then(Add<float>::build(1.f));
@@ -281,18 +291,18 @@ bool runCase(const int width, const int height,
             gpuKernelBase.then(Mul<float>::build(0.5f));
         const auto write = Mul<float>::build(0.25f).then(gpuWriteBase);
         executeOperations<GpuDPP>(stream,
-            details, make_tuple(imageRead, kernelRead),
-            multiply, accumulate, write);
+            details, imageRead, kernelRead,
+            filterPasses(multiply, accumulate), write);
     } else if (fusedKernel) {
         const auto kernelRead =
             gpuKernelBase.then(Mul<float>::build(0.5f));
         executeOperations<GpuDPP>(stream,
-            details, make_tuple(gpuImageBase, kernelRead),
-            multiply, accumulate, gpuWriteBase);
+            details, gpuImageBase, kernelRead,
+            filterPasses(multiply, accumulate), gpuWriteBase);
     } else {
         executeOperations<GpuDPP>(stream,
-            details, make_tuple(gpuImageBase, gpuKernelBase),
-            multiply, accumulate, gpuWriteBase);
+            details, gpuImageBase, gpuKernelBase,
+            filterPasses(multiply, accumulate), gpuWriteBase);
     }
     gpuOutput.download(stream);
     stream.sync();
@@ -342,37 +352,37 @@ int launch_impl() {
         const auto twoPlaneWrite = PerThreadWrite<ND::_3D, float>::build(
             RawPtr<ND::_3D, float>{output.data(),
                 PtrDims<ND::_3D>(16, 16, 2, 1, 16 * sizeof(float))});
-        const auto reads =
-            make_tuple(imageRead, ConstantFilterRead<float>::build(1.f));
+        const auto weights = ConstantFilterRead<float>::build(1.f);
+        const auto passes = filterPasses(mul, add);
         const Details valid{3, 3, 1, 1};
         Stream_<ParArch::CPU> cpuStream;
         if (!throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<ParArch::CPU, Details>>(
-                    cpuStream, invalid, reads, mul, add, write); }) ||
+                executeOperations<StencilDPP<ParArch::CPU, Details>>(
+                    cpuStream, invalid, imageRead, weights, passes, write); }) ||
             !throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<ParArch::CPU, Details>>(
-                    cpuStream, valid, reads, mul, add, twoPlaneWrite); })) {
+                executeOperations<StencilDPP<ParArch::CPU, Details>>(
+                    cpuStream, valid, imageRead, weights, passes, twoPlaneWrite); })) {
             std::printf("CPU accepted invalid arguments\n");
             ok = false;
         }
 #ifdef FK_CPU_MULTITHREAD_ENABLED
         Stream_<ParArch::CPU_MULTITHREAD> stream;
         if (!throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>>(
-                    stream, invalid, reads, mul, add, write); }) ||
+                executeOperations<StencilDPP<ParArch::CPU_MULTITHREAD, Details>>(
+                    stream, invalid, imageRead, weights, passes, write); }) ||
             !throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>>(
-                    stream, invalid, boxFilterReads(invalid, imageRead), mul, add, write); }) ||
+                executeOperations<StencilDPP<ParArch::CPU_MULTITHREAD, Details>>(
+                    stream, invalid, imageRead, boxFilterWeights(invalid), passes, write); }) ||
             !throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>>(
-                    stream, valid, reads, mul, add, twoPlaneWrite); })) {
+                executeOperations<StencilDPP<ParArch::CPU_MULTITHREAD, Details>>(
+                    stream, valid, imageRead, weights, passes, twoPlaneWrite); })) {
             std::printf("CPU_MULTITHREAD accepted invalid arguments\n");
             ok = false;
         }
         // The DPP itself writes nothing with invalid details either
         stream.enqueue([=](const cpu_multithread::Completion& done) {
-            LinearFilterDPP<ParArch::CPU_MULTITHREAD, Details>::exec(
-                done, invalid, reads, mul, add, write);
+            StencilDPP<ParArch::CPU_MULTITHREAD, Details>::exec(
+                done, invalid, imageRead, weights, passes, write);
         });
         stream.sync();
 #endif
@@ -381,11 +391,11 @@ int launch_impl() {
         // pointers are never dereferenced
         Stream gpuStream;
         if (!throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<defaultParArch, Details>>(
-                    gpuStream, invalid, reads, mul, add, write); }) ||
+                executeOperations<StencilDPP<defaultParArch, Details>>(
+                    gpuStream, invalid, imageRead, weights, passes, write); }) ||
             !throwsInvalidArgument([&] {
-                executeOperations<LinearFilterDPP<defaultParArch, Details>>(
-                    gpuStream, valid, reads, mul, add, twoPlaneWrite); })) {
+                executeOperations<StencilDPP<defaultParArch, Details>>(
+                    gpuStream, valid, imageRead, weights, passes, twoPlaneWrite); })) {
             std::printf("GPU accepted invalid arguments\n");
             ok = false;
         }
@@ -397,7 +407,7 @@ int launch_impl() {
             ok = false;
         }
     }
-    if (ok) std::printf("LinearFilterDPP contracts: PASS\n");
+    if (ok) std::printf("StencilDPP linear filter contracts: PASS\n");
     return ok ? 0 : -1;
 }
 

@@ -12,7 +12,8 @@
    See the License for the specific language governing permissions and
    limitations under the License. */
 
-// LinearFilterDPP with batched and 3D reads, and with vector types:
+// The linear filter of StencilDPP (a window with weights, one pass of (multiply, accumulate, Cast); it replaced
+// LinearFilterDPP) with batched and 3D reads, and with vector types:
 // - a BatchRead of crops of different sizes (two of them touch the frame's
 //   edges), with unary operations fused after it, written by a TensorWrite
 //   and by a BatchWrite, gives bit for bit the outputs of one single image
@@ -31,7 +32,8 @@
 
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
 #include <fused_kernel/algorithms/basic_ops/memory_operations.h>
-#include <fused_kernel/algorithms/image_processing/linear_filter.h>
+#include <fused_kernel/algorithms/basic_ops/cast.h>
+#include <fused_kernel/algorithms/image_processing/stencil.h>
 #include <fused_kernel/core/data/ptr_nd.h>
 #include <fused_kernel/core/execution_model/stream.h>
 
@@ -87,8 +89,11 @@ struct Backend {
         // true if the filter ran (or was enqueued or launched), false if the
         // executor rejected the arguments with std::invalid_argument
         try {
-            executeOperations<LinearFilterDPP<PA, Details>>(
-                stream, details, reads, multiply, accumulate, write);
+            // reads: the image read and the weight read, as LinearFilterDPP took them
+            using Acc = GetOutputType_t<Accumulate>;
+            executeOperations<StencilDPP<PA, Details>>(
+                stream, details, get<0>(reads), get<1>(reads),
+                make_tuple(make_tuple(multiply, accumulate, Cast<Acc, Acc>::build())), write);
             return true;
         } catch (const std::invalid_argument&) {
             return false;
@@ -302,7 +307,7 @@ std::vector<T> cropValues(const Crop& crop, const int salt) {
 //    BatchWrite, against three single image calls
 template <ParArch PA>
 bool batchOfCrops() {
-    using Details = LinearFilterDPPDetails<float>;
+    using Details = StencilDPPDetails<StencilWeights::READ>;
     const Details details{3, 3, 1, 1};
     Backend<PA> backend;
     auto frame = makeImage<float, PA>(FRAME_W, FRAME_H, 0);
@@ -380,7 +385,7 @@ bool batchOfCrops() {
 //    plane
 template <ParArch PA>
 bool tensorPlanes() {
-    using Details = LinearFilterDPPDetails<float>;
+    using Details = StencilDPPDetails<StencilWeights::READ>;
     const Details details{3, 3, 1, 1};
     constexpr int W = 19, H = 13, P = 3;
     Backend<PA> backend;
@@ -441,9 +446,7 @@ template <ParArch PA, typename T>
 bool vectorBatch(const char* name) {
     using Acc = VectorType_t<float, cn<T>>;
     using C = Acc;
-    using Details = LinearFilterDPPDetails<T>;
-    static_assert(std::is_same_v<typename Details::AccumulatorType, Acc>,
-                  "The accumulator is float with the channels of T");
+    using Details = StencilDPPDetails<StencilWeights::READ>;
     const Details details{3, 3, 1, 1};
     Backend<PA> backend;
     auto frame = makeImage<T, PA>(FRAME_W, FRAME_H, 0);
@@ -501,8 +504,8 @@ bool vectorBatch(const char* name) {
 template <ParArch PA, typename T>
 bool boxFilter(const char* name) {
     {
-        using Details = LinearFilterDPPDetails<T>;
-        using Acc = typename Details::AccumulatorType;
+        using Details = StencilDPPDetails<StencilWeights::READ>;
+        using Acc = VectorType_t<float, cn<T>>;
         const Details details{3, 3, 1, 1};
         constexpr int W = 29, H = 17;
         Backend<PA> backend;
@@ -517,7 +520,7 @@ bool boxFilter(const char* name) {
         backend.upload(kernel);
         const auto read = PerThreadRead<ND::_2D, T>::build(input);
         const auto boxCoefficient = ConstantFilterRead<Acc>::build(make_set<Acc>(
-            1.f / static_cast<float>(details.kernelWidth * details.kernelHeight)));
+            1.f / static_cast<float>(details.windowWidth * details.windowHeight)));
         bool ok = backend.linear(details, make_tuple(read, boxCoefficient),
                                  Mul<T, Acc, Acc, UnaryType>::build(),
                                  Add<Acc, Acc, Acc, UnaryType>::build(),
@@ -545,7 +548,7 @@ bool boxFilter(const char* name) {
 //    and the executors throw std::invalid_argument
 template <ParArch PA>
 bool planeMismatch() {
-    using Details = LinearFilterDPPDetails<float>;
+    using Details = StencilDPPDetails<StencilWeights::READ>;
     const Details details{3, 3, 1, 1};
     constexpr int W = 11, H = 7;
     Backend<PA> backend;
@@ -623,7 +626,7 @@ int launch_impl() {
 #if defined(__NVCC__) || defined(FK_HIP_BACKEND)
     ok = allCases<defaultParArch>() && ok;
 #endif
-    std::printf("LinearFilterDPP batches and vector types: %s\n",
+    std::printf("StencilDPP linear filter batches and vector types: %s\n",
                 ok ? "PASS" : "FAIL");
     return ok ? 0 : -1;
 }
