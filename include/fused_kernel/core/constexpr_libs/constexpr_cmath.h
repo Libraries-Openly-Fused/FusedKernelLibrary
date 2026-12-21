@@ -410,6 +410,49 @@ namespace cxp {
         }
     };
 
+    // non_zero<OT>: 1 where a value is not 0 and 0 where it is, as the base type of OT (channel by channel when OT is a vector type):
+    // s != 0 ? 1 : 0. A NaN is not 0 (gives 1); -0 is 0 (gives 0).
+    template <typename OT>
+    struct non_zero {
+        struct BaseFunc {
+            using InstanceType = fk::UnaryType;
+            template <typename ST>
+            FK_HOST_DEVICE_FUSE auto exec(const ST& s) {
+                using Out = fk::VBase<OT>;
+                static_assert(std::is_fundamental_v<ST>, "non_zero does not support non fundamental types");
+                return s != static_cast<ST>(0) ? static_cast<Out>(1) : static_cast<Out>(0);
+            }
+        };
+        template <typename T>
+        FK_HOST_DEVICE_FUSE auto f(const T& val) {
+            static_assert(fk::AreSS<OT, T>::value || fk::AreVVEqCN<OT, T>::value,
+                "The output is a scalar for a scalar, or a vector with the same number of channels for a vector.");
+            return Exec<BaseFunc>::exec(val);
+        }
+    };
+
+    // square<OT>: the square of a value computed in the base type of OT (channel by channel when OT is a vector type):
+    // static_cast<OT>(s) * static_cast<OT>(s), one conversion and one product, no other rounding. For an integer OT narrower than int
+    // the product (an int, by the integer promotions) is converted back to OT.
+    template <typename OT>
+    struct square {
+        struct BaseFunc {
+            using InstanceType = fk::UnaryType;
+            template <typename ST>
+            FK_HOST_DEVICE_FUSE auto exec(const ST& s) {
+                using Out = fk::VBase<OT>;
+                static_assert(std::is_fundamental_v<ST>, "square does not support non fundamental types");
+                return static_cast<Out>(static_cast<Out>(s) * static_cast<Out>(s));
+            }
+        };
+        template <typename T>
+        FK_HOST_DEVICE_FUSE auto f(const T& val) {
+            static_assert(fk::AreSS<OT, T>::value || fk::AreVVEqCN<OT, T>::value,
+                "The output is a scalar for a scalar, or a vector with the same number of channels for a vector.");
+            return Exec<BaseFunc>::exec(val);
+        }
+    };
+
     // round_cast<OT>: rounds a float or a double to the nearest integer, ties to even, and converts it to the integer type OT
     // (to the base type of OT, channel by channel, when OT is a vector type), as CUDA's __float2int_rn and __float2uint_rn do.
     // It does not clamp or saturate (cxp::saturate_cast does). The result is the same on every back end when the rounded value is

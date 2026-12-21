@@ -18,6 +18,7 @@
 #include <fused_kernel/core/execution_model/operation_model/operation_model.h>
 #include <fused_kernel/core/utils/vector_utils.h>
 #include <fused_kernel/core/data/tuple.h>
+#include <fused_kernel/core/constexpr_libs/constexpr_cmath.h>
 
 namespace fk {
     template <typename I1, typename I2 = I1, typename O = I1, typename IT = BinaryType>
@@ -133,6 +134,22 @@ namespace fk {
         DECLARE_UNARY_PARENT
         FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
             return get<0>(input) / get<1>(input);
+        }
+    };
+
+    // Square<I, O>: the square of the input computed in O, channel by channel (cxp::square): static_cast<O>(x) * static_cast<O>(x).
+    // O is a scalar for a scalar I, or a vector with the channels of I. For instance Square<float3, double3> squares each channel in
+    // double, for a sum of squares.
+    template <typename I, typename O = I>
+    struct Square {
+    private:
+        using SelfType = Square<I, O>;
+    public:
+        FK_STATIC_STRUCT(Square, SelfType)
+        using Parent = UnaryOperation<I, O, Square<I, O>>;
+        DECLARE_UNARY_PARENT
+        FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+            return cxp::square<OutputType>::f(input);
         }
     };
 } // namespace fk
