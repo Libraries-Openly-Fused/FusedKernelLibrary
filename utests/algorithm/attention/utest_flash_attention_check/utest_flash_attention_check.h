@@ -38,7 +38,10 @@
 //   18. a SCORE IOp that takes Tuple<float, float> (FMax)
 //   19. a step that gives bool (MaxChanged as the ROW_MAX)
 //   20. an output that writes float2, not float
-// Without a macro this file is the test of the correct executions. With FKL_ATTENTION_CHECK_WRONG=1 to 20 it holds only
+//   The short FlashAttentionMmaDPP, which chooses its tiles
+//   21. the SCORE IOp of 10: the full type reports it, once, although the short one compiles several of them
+//   22. tiles in a type without IOp types
+// Without a macro this file is the test of the correct executions. With FKL_ATTENTION_CHECK_WRONG=1 to 22 it holds only
 // the WRONG execution, which must not compile: CMakeLists.txt of this folder builds each one as a target that is not part
 // of "all", with a ctest test that passes only if the build fails with the message of the check and with no other error.
 #define __ONLY_CU__ // This file is only generated and compiled with nvcc, not with the host compiler
@@ -72,6 +75,14 @@ static void runMma(fk::Stream& stream, const Q& q, const K& k, const V& v, const
                                          Products, Softmax, Output, 64, 64, 4>;
     fk::executeOperations<DPP>(stream, fk::FlashAttentionMmaDetails{CHECK_BH, CHECK_S, CHECK_S, false}, q, k, v, stages,
                                products, softmax, output);
+}
+
+// The same call with the short type
+template <typename Q, typename K, typename V, typename Stages, typename Products, typename Softmax, typename Output>
+static void runMmaShort(fk::Stream& stream, const Q& q, const K& k, const V& v, const Stages& stages,
+                        const Products& products, const Softmax& softmax, const Output& output) {
+    fk::executeOperations<fk::FlashAttentionMmaDPP<fk::ParArch::GPU_NVIDIA, CHECK_D>>(
+        stream, fk::FlashAttentionMmaDetails{CHECK_BH, CHECK_S, CHECK_S, false}, q, k, v, stages, products, softmax, output);
 }
 
 template <typename Q, typename K, typename V, typename Products, typename Softmax, typename Output>
@@ -151,6 +162,7 @@ int launch() {
     // Wrong IOps with a silent report: nothing else is instantiated with them (see AttentionCheckNotAnIOp)
     const AttentionCheckNotAnIOp no{};
     runMma<fk::AttentionStaging::COPY>(stream, no, no, no, no, no, no, no);
+    runMmaShort(stream, no, no, no, no, no, no, no);
     runSimt(stream, no, no, no, no, no, no);
     // The correct executions on the GPU (sm_80 or newer for the tensor cores): Q = K = V, all ones, so every output is 1
     int device = 0, major = 0;
@@ -169,6 +181,15 @@ int launch() {
         stream.sync();
         gpuErrchk(cudaMemcpy(got.data(), o, n * sizeof(float), cudaMemcpyDeviceToHost));
         for (const float x : got) ok = ok && std::abs(x - 1.f) < 1e-3f;
+        gpuErrchk(cudaMemset(o, 0xff, n * sizeof(float)));
+        runMmaShort(stream, raw, raw, raw, stages, products,
+            fk::make_tuple(init, score, scoreEdge, maxOp, rowMax, correction, changed, probability, probabilityEdge, sum,
+                           rescale, pack, normalizer, finalOp),
+            output);
+        stream.sync();
+        std::vector<float> gotShort(n);
+        gpuErrchk(cudaMemcpy(gotShort.data(), o, n * sizeof(float), cudaMemcpyDeviceToHost));
+        ok = ok && gotShort == got;
     }
     runSimt(stream, read, read, read, simtProducts,
             fk::make_tuple(init, simtScore, simtMax, simtExp, simtExp, sum, rescale, normalizer, finalOp), simtOutput);
@@ -247,6 +268,17 @@ int launch() {
             fk::make_tuple(init, simtScore, changed, simtExp, simtExp, sum, rescale, normalizer, finalOp), simtOutput);
 #elif FKL_ATTENTION_CHECK_WRONG == 20
     runSimt(stream, read, read, read, simtProducts, simtSoftmax, output);
+#elif FKL_ATTENTION_CHECK_WRONG == 21
+    runMmaShort(stream, raw, raw, raw, stages, products,
+        fk::make_tuple(init, scoreEdge, scoreEdge, maxOp, rowMax, correction, changed, probability, probabilityEdge, sum,
+                       rescale, pack, normalizer, finalOp),
+        output);
+#elif FKL_ATTENTION_CHECK_WRONG == 22
+    fk::executeOperations<fk::FlashAttentionMmaDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, fk::AttentionStaging::COPY,
+                                                   fk::AttentionStaging::COPY, void, void, void, void, void, void, void,
+                                                   64, 64, 4>>(
+        stream, fk::FlashAttentionMmaDetails{CHECK_BH, CHECK_S, CHECK_S, false}, raw, raw, raw, stages, products, softmax,
+        output);
 #endif
     return 0;
 #endif

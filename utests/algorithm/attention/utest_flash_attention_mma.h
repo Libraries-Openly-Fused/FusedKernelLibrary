@@ -26,9 +26,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -178,6 +180,36 @@ static void mma(Stream& stream, const FlashAttentionMmaDetails& details, const Q
     using DPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QS, KVS, QR, KR, VR, Stages, Products, Softmax, Output,
                                      BQ, BKV, NW>;
     executeOperations<DPP>(stream, details, q, k, v, stages, products, softmax, output);
+}
+
+// Runs the short FlashAttentionMmaDPP, which chooses its tiles, with the same arguments, and compares its output bitwise
+// with full, the output of the full type of the tiles BQ x BKV x NW: they must be the ones of the automatic choice
+template <int HEAD_DIM, AttentionStaging QS, AttentionStaging KVS, int BQ, int BKV, int NW, typename QR, typename KR,
+          typename VR, typename Stages, typename Products, typename Softmax>
+static void checkShortType(const std::string& name, Stream& stream, const FlashAttentionMmaDetails& details, const QR& q,
+                           const KR& k, const VR& v, const Stages& stages, const Products& products, const Softmax& softmax,
+                           const std::vector<float>& full) {
+    using ShortDPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QS, KVS>;
+    const FlashAttentionMmaTiles tiles = ShortDPP::build_details(details).tiles;
+    if (tiles.blockQ != BQ || tiles.blockKV != BKV || tiles.numWarps != NW) {
+        std::cout << "FAIL " << name << ": the short type chose " << tiles.blockQ << "x" << tiles.blockKV << "x"
+                  << tiles.numWarps << ", expected " << BQ << "x" << BKV << "x" << NW << std::endl;
+        ++failures;
+        return;
+    }
+    DeviceBuffer<float> o(full.size());
+    executeOperations<ShortDPP>(stream, details, q, k, v, stages, products, softmax,
+                                floatPairWrite<HEAD_DIM>(o.ptr, details.batchHeads, details.seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+    size_t unwritten = 0;
+    for (const float x : got) unwritten += std::isnan(x) ? 1 : 0;
+    const bool same = std::memcmp(got.data(), full.data(), full.size() * sizeof(float)) == 0;
+    std::cout << ((same && unwritten == 0) ? "ok   " : "FAIL ") << name << ": short type, tiles " << BQ << "x" << BKV << "x"
+              << NW << ", " << (same ? "bitwise equal to" : "DIFFERENT from") << " the full type, " << unwritten
+              << " elements not written" << std::endl;
+    failures += (same && unwritten == 0) ? 0 : 1;
 }
 
 // ALiBi in the scaled base-2 domain, column only: s * scale * log2(e) + slope * log2(e) * k. The bias -slope * (q - k)
@@ -456,6 +488,8 @@ static void testMma(const char* name, const int bh, const int seqQ, const int se
     gpuErrchk(cudaGetLastError());
 
     const std::vector<float> gotMma = oMma.download(), gotSimt = oSimt.download();
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, 64, 64, 4>(
+        name, stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRaw, kRaw, vRaw, stages, products, softmax, gotMma);
     double errMmaSimt = 0.0;
     for (size_t i = 0; i < nQ; ++i)
         errMmaSimt = std::max(errMmaSimt, (std::isnan(gotMma[i]) || std::isnan(gotSimt[i])) ? 1e300
@@ -587,12 +621,17 @@ static void testMmaQuant(const char* name, const int bh, const int seqQ, const i
     const auto vBytes = makeAttentionRead<int8_t>(bv8.ptr, bh, seqK, HEAD_DIM);
     const auto stages = make_tuple(NoStage{}, TokenDequantStage<T>::build({bkS.ptr, seqK}),
                                    TokenDequantStage<T>::build({bvS.ptr, seqK}));
+    const auto softmax = usualSoftmax(rsqrtf(static_cast<float>(HEAD_DIM)));
     mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY_THEN_STAGE, BQ, 32, 4>(
-        stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRaw, kBytes, vBytes, stages, mmaProducts(),
-        usualSoftmax(rsqrtf(static_cast<float>(HEAD_DIM))), floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+        stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRaw, kBytes, vBytes, stages, mmaProducts(), softmax,
+        floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
     stream.sync();
     gpuErrchk(cudaGetLastError());
-    report(name, maxError(o.download(), dref), tol);
+    const std::vector<float> got = o.download();
+    report(name, maxError(got, dref), tol);
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY_THEN_STAGE, BQ, 32, 4>(
+        name, stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRaw, kBytes, vBytes, stages, mmaProducts(),
+        softmax, got);
 }
 
 // The register schedule (REGISTERS): float reads through their exec, Q fused with Mul(0.5) (read.then(Mul)), packed to
@@ -615,12 +654,17 @@ static void testMmaRegisters(const char* name, const int bh, const int seqQ, con
     const auto vRead = makeAttentionRead(fv.ptr, bh, seqK, HEAD_DIM);
     const auto stages = make_tuple(PackBf16x2::build(), PackBf16x2::build(), PackBf16x2::build());
     constexpr int BQ = HEAD_DIM <= 64 ? 128 : 64;
+    const auto softmax = usualSoftmax(rsqrtf(static_cast<float>(HEAD_DIM)));
     mma<HEAD_DIM, AttentionStaging::REGISTERS, AttentionStaging::REGISTERS, BQ, 32, 4>(
-        stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRead, kRead, vRead, stages, mmaProducts(),
-        usualSoftmax(rsqrtf(static_cast<float>(HEAD_DIM))), floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+        stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRead, kRead, vRead, stages, mmaProducts(), softmax,
+        floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
     stream.sync();
     gpuErrchk(cudaGetLastError());
-    report(name, maxError(o.download(), dref), tol);
+    const std::vector<float> got = o.download();
+    report(name, maxError(got, dref), tol);
+    checkShortType<HEAD_DIM, AttentionStaging::REGISTERS, AttentionStaging::REGISTERS, BQ, 32, 4>(
+        name, stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, qRead, kRead, vRead, stages, mmaProducts(), softmax,
+        got);
 }
 
 // ALiBi and soft capping as score IOps (COPY, D64, BQ64 / BKV64)
@@ -707,6 +751,143 @@ static void testMmaSlidingWindow(const double tol) {
     stream.sync();
     gpuErrchk(cudaGetLastError());
     report("FA-MMA block sparsity + sliding window 100, d64 s512 causal", maxError(o.download(), dref), tol);
+}
+
+// The short type on the tiles that the other tests do not reach (128x64, 64x128, 128x128 with 8 warps): the full type of
+// the tiles against the oracle, and the short type bitwise equal to it. With maskBlock > 0, a sliding window of that
+// block granularity: the choice must take it into account (causal D64 s1024 is 64x128 without a mask, and 64x64 with a
+// mask of 64 x 64 blocks, which 64x128 does not divide)
+template <int HEAD_DIM, int BQ, int BKV, int NW>
+static void testMmaShortTiles(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
+                              const double tol, const unsigned seed, const int maskBlock = 0, const int window = 0) {
+    std::mt19937 rng(seed);
+    const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
+    const Bf16Data hq(nQ, rng), hk(nK, rng), hv(nK, rng);
+    std::vector<double> dref;
+    const int limit = maskBlock > 0 ? window : seqQ + seqK;
+    cpuAttention(hq.d, hk.d, hv.d, dref, bh, seqQ, seqK, HEAD_DIM, 1.0 / std::sqrt((double)HEAD_DIM), causal,
+                 [&](const double s, const int i, const int j) { return i - j >= limit ? -INFINITY : s; });
+    const DeviceBuffer<__nv_bfloat16> bq(hq.bits), bk(hk.bits), bv(hv.bits);
+    const std::vector<unsigned char> mask = maskBlock > 0
+        ? makeSlidingWindowBlockMask(bh, seqQ, seqK, window, maskBlock, maskBlock) : std::vector<unsigned char>(1, 1);
+    const DeviceBuffer<unsigned char> dmask(mask);
+    FlashAttentionMmaDetails details{bh, seqQ, seqK, causal};
+    if (maskBlock > 0) {
+        details.sparse.mask = dmask.ptr;
+        details.sparse.nQBlocks = (seqQ + maskBlock - 1) / maskBlock;
+        details.sparse.nKVBlocks = (seqK + maskBlock - 1) / maskBlock;
+        details.sparse.maskBQ = maskBlock;
+        details.sparse.maskBKV = maskBlock;
+    }
+    const auto qRaw = makeAttentionRead<__nv_bfloat16>(bq.ptr, bh, seqQ, HEAD_DIM);
+    const auto kRaw = makeAttentionRead<__nv_bfloat16>(bk.ptr, bh, seqK, HEAD_DIM);
+    const auto vRaw = makeAttentionRead<__nv_bfloat16>(bv.ptr, bh, seqK, HEAD_DIM);
+    const WindowParams win{rsqrtf(static_cast<float>(HEAD_DIM)), limit};
+    const auto softmax = naturalSoftmax(WindowScore::build(win), WindowEdgeScore::build(win));
+    DeviceBuffer<float> o(nQ);
+    Stream stream;
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, NW>(
+        stream, details, qRaw, kRaw, vRaw, noStages(), mmaProducts(), softmax, floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+    report(name, maxError(got, dref), tol);
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, NW>(
+        name, stream, details, qRaw, kRaw, vRaw, noStages(), mmaProducts(), softmax, got);
+}
+
+// attention_mma_detail::AutomaticTiles is exactly the set of the tiles that flashAttentionMmaTiles returns, over the
+// shapes and the mask granularities on both sides of every threshold of the choice (host only)
+template <typename... Tiles>
+static std::vector<FlashAttentionMmaTiles> tilesOf(const TypeList<Tiles...>&) {
+    return { FlashAttentionMmaTiles{Tiles::BLOCK_Q, Tiles::BLOCK_KV, Tiles::NUM_WARPS}... };
+}
+template <int HEAD_DIM, AttentionStaging KVS>
+static void testAutomaticTiles(const std::string& staging) {
+    const std::vector<FlashAttentionMmaTiles> listed = tilesOf(attention_mma_detail::AutomaticTiles<HEAD_DIM, KVS>{});
+    std::vector<size_t> reached(listed.size(), 0);
+    size_t outside = 0;
+    const unsigned char anyMask = 1;
+    for (const int bh : {1, 8, 63, 64, 128, 512}) {
+        for (const int seqQ : {1, 512, 1023, 1024, 4095, 4096, 8191, 8192, 16383, 16384, 65536}) {
+            for (const bool causal : {false, true}) {
+                for (const int maskBlock : {0, 32, 64, 128, 256}) {
+                    BlockSparsity sparse;
+                    if (maskBlock > 0) {
+                        sparse.mask = &anyMask;
+                        sparse.maskBQ = maskBlock;
+                        sparse.maskBKV = maskBlock;
+                    }
+                    const FlashAttentionMmaTiles t = flashAttentionMmaTiles<HEAD_DIM, KVS>(bh, seqQ, causal, sparse);
+                    bool found = false;
+                    for (size_t i = 0; i < listed.size(); ++i) {
+                        if (t.blockQ == listed[i].blockQ && t.blockKV == listed[i].blockKV && t.numWarps == listed[i].numWarps) {
+                            ++reached[i];
+                            found = true;
+                        }
+                    }
+                    outside += found ? 0 : 1;
+                }
+            }
+        }
+    }
+    const size_t never = static_cast<size_t>(std::count(reached.begin(), reached.end(), size_t{0}));
+    const bool ok = outside == 0 && never == 0;
+    std::cout << (ok ? "ok   " : "FAIL ") << "AutomaticTiles d" << HEAD_DIM << " " << staging << ": " << listed.size()
+              << " tiles, " << never << " never chosen, " << outside << " choices outside the list" << std::endl;
+    failures += ok ? 0 : 1;
+}
+template <int HEAD_DIM>
+static void testAutomaticTilesOfHeadDim() {
+    testAutomaticTiles<HEAD_DIM, AttentionStaging::COPY>("COPY");
+    testAutomaticTiles<HEAD_DIM, AttentionStaging::COPY_THEN_STAGE>("COPY_THEN_STAGE");
+    testAutomaticTiles<HEAD_DIM, AttentionStaging::REGISTERS>("REGISTERS");
+}
+
+// What must throw, before any launch: tiles outside AutomaticTiles (std::logic_error), and through the short type the
+// checks of the full one: a mask granularity that no tile divides, and a split workspace (std::invalid_argument)
+template <typename Exception, typename Call>
+static void expectThrow(const std::string& name, const Call& call) {
+    bool thrown = false;
+    try {
+        call();
+    } catch (const Exception&) {
+        thrown = true;
+    }
+    std::cout << (thrown ? "ok   " : "FAIL ") << name << (thrown ? " throws" : " does not throw") << std::endl;
+    failures += thrown ? 0 : 1;
+}
+static void testMmaShortThrows() {
+    constexpr int HEAD_DIM = 64;
+    constexpr AttentionStaging COPY = AttentionStaging::COPY;
+    const int bh = 1, seq = 64;
+    const DeviceBuffer<__nv_bfloat16> b((size_t)bh * seq * HEAD_DIM);
+    DeviceBuffer<float> o((size_t)bh * seq * HEAD_DIM);
+    const DeviceBuffer<unsigned char> mask(std::vector<unsigned char>(4, 1));
+    const auto raw = makeAttentionRead<__nv_bfloat16>(b.ptr, bh, seq, HEAD_DIM);
+    const auto softmax = usualSoftmax(rsqrtf(static_cast<float>(HEAD_DIM)));
+    const auto output = floatPairWrite<HEAD_DIM>(o.ptr, bh, seq);
+    Stream stream;
+    const auto runShort = [&](const FlashAttentionMmaDetails& details) {
+        executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM>>(stream, details, raw, raw, raw, noStages(),
+                                                                               mmaProducts(), softmax, output);
+    };
+    const FlashAttentionMmaDetails dense{bh, seq, seq, false};
+    FlashAttentionMmaDetails fineMask = dense, split = dense;
+    fineMask.sparse = BlockSparsity{mask.ptr, 2, 2, 32, 32};
+    split.splits = 2;
+    // a std::invalid_argument is a std::logic_error too: the first one must not be the full type's
+    expectThrow<std::logic_error>("FA-MMA tiles outside AutomaticTiles (32x32x4)", [&] {
+        try {
+            attention_mma_detail::executeChosen<HEAD_DIM, COPY, COPY>(attention_mma_detail::AutomaticTiles<HEAD_DIM, COPY>{},
+                stream, dense, FlashAttentionMmaTiles{32, 32, 4}, raw, raw, raw, noStages(), mmaProducts(), softmax, output);
+        } catch (const std::invalid_argument&) {
+        }
+    });
+    expectThrow<std::invalid_argument>("FA-MMA short type, mask of 32 x 32 blocks", [&] { runShort(fineMask); });
+    expectThrow<std::invalid_argument>("FA-MMA short type, splits in the details", [&] { runShort(split); });
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
 }
 
 // The output in (batch, sequence, heads, HEAD_DIM) order through another write (BshdPairWrite), 2 batches of 3 heads
@@ -831,6 +1012,18 @@ int launch() {
     testMmaTransposedOutput(TOL);
     testMmaSigmoid(1e-2);
     testMmaScaledProduct(TOL);
+    // the short type: the rest of the tiles of the automatic choice, a block-sparse mask, the list of the tiles, the throws
+    testMmaShortTiles<64, 128, 64, 4>("FA-MMA tiles 128x64 dense d64 b64 s1024->s96", 64, 1024, 96, false, TOL, 51);
+    testMmaShortTiles<64, 64, 128, 4>("FA-MMA tiles 64x128 causal d64 b2 s1024", 2, 1024, 1024, true, TOL, 52);
+    testMmaShortTiles<128, 128, 128, 8>("FA-MMA tiles 128x128x8 dense d128 b1 s16384->s200", 1, 16384, 200, false, TOL, 53);
+    testMmaShortTiles<64, 64, 64, 4>("FA-MMA block mask 64x64, window 100, causal d64 b2 s1024", 2, 1024, 1024, true, TOL, 54,
+                                     64, 100);
+    testAutomaticTilesOfHeadDim<32>();
+    testAutomaticTilesOfHeadDim<64>();
+    testAutomaticTilesOfHeadDim<96>();
+    testAutomaticTilesOfHeadDim<128>();
+    testAutomaticTilesOfHeadDim<160>();
+    testMmaShortThrows();
     if (failures == 0) { return 0; }
     std::cout << failures << " FlashAttentionMmaDPP check(s) FAILED" << std::endl;
     return -1;

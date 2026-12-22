@@ -34,6 +34,22 @@ namespace fk {
         }
     };
 
+    // IsNonZero<I, O>: 1 where the input is not 0 and 0 where it is, as O, channel by channel (cxp::non_zero): input != 0 ? 1 : 0.
+    // O is a scalar for a scalar I, or a vector with the channels of I. For instance IsNonZero<float3, uint3> counts the non-zero
+    // channels of a pixel when it is the first operation of a sum.
+    template <typename I, typename O = I>
+    struct IsNonZero {
+    private:
+        using SelfType = IsNonZero<I, O>;
+    public:
+        FK_STATIC_STRUCT(IsNonZero, SelfType)
+        using Parent = UnaryOperation<I, O, IsNonZero<I, O>>;
+        DECLARE_UNARY_PARENT
+        FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+            return cxp::non_zero<OutputType>::f(input);
+        }
+    };
+
     template <typename I, typename P = I, typename O = I, typename IType = BinaryType>
     struct Max {
     private:
