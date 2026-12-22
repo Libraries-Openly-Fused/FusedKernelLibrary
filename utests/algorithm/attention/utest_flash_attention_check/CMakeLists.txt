@@ -33,7 +33,9 @@ set(ATTENTION_CHECK_MESSAGE_17 "FlashAttentionDPP: the INIT IOp must take NullTy
 set(ATTENTION_CHECK_MESSAGE_18 "FlashAttentionDPP: the SCORE IOp must take Tuple")
 set(ATTENTION_CHECK_MESSAGE_19 "FlashAttentionDPP: a softmax step IOp must take Tuple")
 set(ATTENTION_CHECK_MESSAGE_20 "FlashAttentionDPP needs a Write IOp of float for the output")
-set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
+set(ATTENTION_CHECK_MESSAGE_21 "FlashAttentionMmaDPP: the SCORE IOp must take Tuple")
+set(ATTENTION_CHECK_MESSAGE_22 "FlashAttentionMmaDPP without IOp types chooses its tiles")
+set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)
 
 # An executable built from utest_flash_attention_check.h for CUDA, with the compile definitions DEFINITIONS, not part of
 # "all" and without a test that runs it

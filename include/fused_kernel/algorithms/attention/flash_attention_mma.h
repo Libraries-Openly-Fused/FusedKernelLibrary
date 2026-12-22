@@ -19,9 +19,17 @@
  * for consumer Blackwell and Ada (sm_80 and newer: ldmatrix, cp.async, bf16 mma; no WGMMA/tcgen05/TMEM, the same
  * constraint set as Dao-AILab/flash-attention PR #2634 and CUTLASS PR #3030).
  *
+ *   executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM[, Q_STAGING, KV_STAGING]>>(
+ *       stream, details, qRead, kRead, vRead, stages, products, softmax, output)
  *   executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp,
  *                                          Stages, Products, Softmax, OutputIOp, BLOCK_Q, BLOCK_KV, NUM_WARPS>>(
  *       stream, details, qRead, kRead, vRead, stages, products, softmax, output)
+ *
+ * The short type (the first call; both stagings are COPY if it does not name them) chooses its tiles: its executor takes
+ * the IOp types from the arguments and the tiles from flashAttentionMmaTiles at run time, and launches the kernel of the
+ * full type (the second call) with them, one launch per call, as the executor of TransformDPP chooses between its
+ * variants. It compiles the kernels of all the tiles that the choice can return for its HEAD_DIM and KV_STAGING. The full
+ * type names its tiles, and compiles one kernel. Neither splits the KV range: that is FlashAttentionMmaSplitKVDPP.
  *
  * The DPP does not operate on the data (Oscar's decision of 2026-12-05: a DPP does not contain code that modifies the
  * data; ReduceDPP is the model). Every value it computes or converts, and every constant it puts into the data, comes
@@ -450,9 +458,11 @@ inline constexpr bool reportIOps =
                std::decay_t<Products>, std::decay_t<Softmax>, std::decay_t<OutputIOp>>::reported;
 } // namespace attention_mma_detail
 
-template <ParArch PA, int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING,
-          typename QIOp, typename KIOp, typename VIOp, typename Stages, typename Products, typename Softmax,
-          typename OutputIOp, int BLOCK_Q = (HEAD_DIM <= 64 ? 128 : 64), int BLOCK_KV = 32, int NUM_WARPS = 4>
+// Without the IOp types (void) this is the short type, which chooses its tiles (defined after flashAttentionMmaTiles)
+template <ParArch PA, int HEAD_DIM, AttentionStaging Q_STAGING = AttentionStaging::COPY,
+          AttentionStaging KV_STAGING = AttentionStaging::COPY, typename QIOp = void, typename KIOp = void,
+          typename VIOp = void, typename Stages = void, typename Products = void, typename Softmax = void,
+          typename OutputIOp = void, int BLOCK_Q = (HEAD_DIM <= 64 ? 128 : 64), int BLOCK_KV = 32, int NUM_WARPS = 4>
 struct FlashAttentionMmaDPP;
 
 template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename QIOp, typename KIOp,
@@ -1853,8 +1863,10 @@ inline void checkRead(const ReadIOp& read, const int batchHeads, const int seq, 
 }
 } // namespace attention_mma_detail
 
-/* The tiles of the automatic choice, for the caller to name the FlashAttentionMmaDPP with them: the executors take the
- * tiles from the type only. K and V copied without a stage (KV_STAGING COPY, cp.async streaming)
+/* The tiles of the automatic choice: the executor of the short FlashAttentionMmaDPP takes them from here at run time, and
+ * a caller can name the full type with them (its executor, and the one of the split, take the tiles from the type).
+ * attention_mma_detail::AutomaticTiles lists, as types, all the tiles that this function can return with 4 warps: change
+ * both together. K and V copied without a stage (KV_STAGING COPY, cp.async streaming)
  * prefer BQ64/BKV64
  * (deep cp.async overlap; with the S/P union d128 fits at 174 regs and BKV64
  * beats BKV32 by ~13%), the staged and register schedules BQ128/BKV32 at HEAD_DIM <= 64
@@ -1921,7 +1933,60 @@ inline FlashAttentionMmaTiles flashAttentionMmaTiles(const int batchHeads, const
     }
 }
 
-/* The split-KV decision for the MmaDPP the caller has chosen:
+namespace attention_mma_detail {
+template <int BQ, int BKV, int NW>
+struct TilesType {
+    static constexpr int BLOCK_Q = BQ;
+    static constexpr int BLOCK_KV = BKV;
+    static constexpr int NUM_WARPS = NW;
+};
+
+// All the tiles that flashAttentionMmaTiles<HEAD_DIM, KV_STAGING> can return (with 4 warps given), as types
+template <int HEAD_DIM, AttentionStaging KV_STAGING>
+constexpr auto automaticTiles() {
+    if constexpr (KV_STAGING != AttentionStaging::COPY) {
+        return TypeList<TilesType<(HEAD_DIM <= 64 ? 128 : 64), 32, 4>>{};
+    } else if constexpr (HEAD_DIM <= 64) {
+        return TypeList<TilesType<128, 64, 4>, TilesType<64, 128, 4>, TilesType<64, 64, 4>>{};
+    } else if constexpr (HEAD_DIM == 128) {
+        return TypeList<TilesType<128, 128, 8>, TilesType<64, 64, 4>>{};
+    } else {
+        return TypeList<TilesType<64, 64, 4>>{};
+    }
+}
+template <int HEAD_DIM, AttentionStaging KV_STAGING>
+using AutomaticTiles = decltype(automaticTiles<HEAD_DIM, KV_STAGING>());
+} // namespace attention_mma_detail
+
+/* The short FlashAttentionMmaDPP, without IOp types: its executor chooses the tiles at run time. build_details makes the
+ * choice, from the details and their block sparsity; the executor calls it, not the user. The tiles stay on the host:
+ * they are not in FlashAttentionMmaDetails, which is a parameter of the kernel. */
+template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, int BLOCK_Q, int BLOCK_KV, int NUM_WARPS>
+struct FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void, void, void,
+                            void, BLOCK_Q, BLOCK_KV, NUM_WARPS> {
+private:
+    using SelfType = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void,
+                                          void, void, void, BLOCK_Q, BLOCK_KV, NUM_WARPS>;
+    static_assert(BLOCK_Q == (HEAD_DIM <= 64 ? 128 : 64) && BLOCK_KV == 32 && NUM_WARPS == 4,
+                  "FlashAttentionMmaDPP without IOp types chooses its tiles: name the IOp types to name the tiles");
+public:
+    static constexpr ParArch PAR_ARCH = ParArch::GPU_NVIDIA;
+    static constexpr AttentionStaging STAGING_Q = Q_STAGING;
+    static constexpr AttentionStaging STAGING_KV = KV_STAGING;
+    FK_STATIC_STRUCT(FlashAttentionMmaDPP, SelfType)
+
+    // Host only: the details of the kernel, and the tiles that name the full type
+    struct Details {
+        FlashAttentionMmaDetails kernelDetails;
+        FlashAttentionMmaTiles tiles;
+    };
+    FK_HOST_STATIC Details build_details(const FlashAttentionMmaDetails& details) {
+        return { details, flashAttentionMmaTiles<HEAD_DIM, KV_STAGING>(details.batchHeads, details.seqQ, details.causal,
+                                                                       details.sparse) };
+    }
+};
+
+/* The split-KV decision for the MmaDPP the caller has chosen, a full type (the short one does not split):
  * 1 = no split (executeOperations<MmaDPP>),
  * more = executeOperations<FlashAttentionMmaSplitKVDPP<same arguments>> with
  * that many splits, then its CombineDPP. Always 1 with a block-sparse mask
@@ -1973,8 +2038,9 @@ inline size_t flashAttentionMmaPartialFloats(const int batchHeads, const int seq
     return (size_t)batchHeads * seqQ * splits * (headDim + 2);
 }
 
-/* The executor of FlashAttentionMmaDPP, one kernel and no split (the tiles and the warps come from the type;
- * flashAttentionMmaTiles and flashAttentionMmaSplits give the automatic choice):
+/* The executor of the full FlashAttentionMmaDPP, one kernel and no split (the tiles and the warps come from the type;
+ * flashAttentionMmaTiles and flashAttentionMmaSplits give the automatic choice; the executor of the short type, below,
+ * makes the choice of the tiles and calls this one):
  *   executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp,
  *                                          Stages, Products, Softmax, OutputIOp, BLOCK_Q, BLOCK_KV, NUM_WARPS>>(
  *       stream, details, q, k, v, stages, products, softmax, output)
@@ -2031,6 +2097,62 @@ public:
                 attention_mma_detail::reportIOps<Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp, Stages, Products, Softmax,
                                                  OutputIOp>;
         }
+    }
+};
+
+namespace attention_mma_detail {
+// Executes the full type of the IOps with Tiles, if they are the chosen ones
+template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename Tiles, typename... IOps>
+inline bool executeIfChosen(Stream_<ParArch::GPU_NVIDIA>& stream, const FlashAttentionMmaDetails& details,
+                            const FlashAttentionMmaTiles& chosen, const IOps&... iOps) {
+    if (chosen.blockQ != Tiles::BLOCK_Q || chosen.blockKV != Tiles::BLOCK_KV || chosen.numWarps != Tiles::NUM_WARPS) {
+        return false;
+    }
+    Executor<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, IOps..., Tiles::BLOCK_Q,
+                                  Tiles::BLOCK_KV, Tiles::NUM_WARPS>>::executeOperations(stream, details, iOps...);
+    return true;
+}
+
+// Executes the full type of the IOps with the chosen tiles, which must be one of Tiles
+template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename... Tiles, typename... IOps>
+inline void executeChosen(const TypeList<Tiles...>&, Stream_<ParArch::GPU_NVIDIA>& stream,
+                          const FlashAttentionMmaDetails& details, const FlashAttentionMmaTiles& chosen,
+                          const IOps&... iOps) {
+    const bool executed =
+        (executeIfChosen<HEAD_DIM, Q_STAGING, KV_STAGING, Tiles>(stream, details, chosen, iOps...) || ...);
+    if (!executed) {
+        throw std::logic_error("FlashAttentionMmaDPP: the chosen tiles (BQ=" + std::to_string(chosen.blockQ) + ", BKV=" +
+                               std::to_string(chosen.blockKV) + ", " + std::to_string(chosen.numWarps) +
+                               " warps) are not in AutomaticTiles");
+    }
+}
+} // namespace attention_mma_detail
+
+/* The executor of the short FlashAttentionMmaDPP, one kernel and no split:
+ *   executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM[, Q_STAGING, KV_STAGING]>>(
+ *       stream, details, q, k, v, stages, products, softmax, output)
+ * It chooses the tiles (build_details) and calls the executor of the full type of these IOps with them, which makes all
+ * the checks and the launch. If the granularity of a block-sparse mask fits none of the tiles, the choice is 64 x 64 and
+ * that executor throws std::invalid_argument. */
+template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, int BLOCK_Q, int BLOCK_KV, int NUM_WARPS>
+struct Executor<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void, void,
+                                     void, void, BLOCK_Q, BLOCK_KV, NUM_WARPS>> {
+private:
+    using DPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void, void,
+                                     void, void, BLOCK_Q, BLOCK_KV, NUM_WARPS>;
+    using SelfType = Executor<DPP>;
+public:
+    FK_STATIC_STRUCT(Executor, SelfType)
+    FK_HOST_FUSE ParArch parArch() { return ParArch::GPU_NVIDIA; }
+    template <typename QIOp, typename KIOp, typename VIOp, typename Stages, typename Products, typename Softmax,
+              typename OutputIOp>
+    FK_HOST_STATIC void executeOperations(Stream_<ParArch::GPU_NVIDIA>& stream, const FlashAttentionMmaDetails& details,
+                                          const QIOp& q, const KIOp& k, const VIOp& v, const Stages& stages,
+                                          const Products& products, const Softmax& softmax, const OutputIOp& output) {
+        const typename DPP::Details chosen = DPP::build_details(details);
+        attention_mma_detail::executeChosen<HEAD_DIM, Q_STAGING, KV_STAGING>(
+            attention_mma_detail::AutomaticTiles<HEAD_DIM, KV_STAGING>{}, stream, chosen.kernelDetails, chosen.tiles, q, k,
+            v, stages, products, softmax, output);
     }
 };
 
