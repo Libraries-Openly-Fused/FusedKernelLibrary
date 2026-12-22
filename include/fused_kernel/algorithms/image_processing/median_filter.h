@@ -1,4 +1,5 @@
-/* Copyright 2025-2026 Oscar Amoros Huguet, Johnny Nunez
+/* Copyright 2025-2026 Oscar Amoros Huguet
+   Copyright 2026 Johnny Nunez
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
