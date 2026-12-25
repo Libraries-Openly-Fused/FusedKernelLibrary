@@ -55,7 +55,9 @@
  *
  * The tiles of a causal call that are completely above the diagonal are not executed: a block runs the tiles of keys up to
  * the one of its last query. Only the tiles from the key of its first query on can cross the diagonal, and only the last
- * tile the end of the keys: these tiles use SCORE_EDGE and PROBABILITY_EDGE.
+ * tile the end of the keys. A warp takes such a tile in parts of 32 keys (softmaxEdgeTile): SCORE_EDGE and PROBABILITY_EDGE
+ * are for the part that the diagonal or the end crosses, and for the ones after it. S is not read for these last ones, and
+ * SCORE_EDGE gets a product of 0.
  *
  * Tensor memory (columns of 128 lanes x 32 bits): the scores S of a tile, a column per key; the probabilities P over the
  * first of them, 4 (DEPTH 32) or 2 (DEPTH 16) in a column; the output O, HEAD_DIM columns; with a third product, HEAD_DIM
@@ -67,7 +69,8 @@
  *
  * SCORE_COLUMNS: the columns of S that a thread holds in registers at a time. Without it (0) they are all the columns of a
  * tile, and a thread reads S once. With fewer, 32 or 64, it reads S twice, first for the maximum of the row and then for the
- * probabilities, and writes the P of each part over columns it has read already. */
+ * probabilities, and writes the P of each part over columns it has read already. A tile with keys outside the shape is
+ * always read once. */
 
 #include <fused_kernel/algorithms/attention/attention_operations.h>
 #include <fused_kernel/algorithms/attention/flash_attention_mma.h>
@@ -131,7 +134,8 @@ struct TmemOperands {
  *   release(address, columns)                by the 32 threads of one warp
  *   load(r, from), waitLoads()               the columns from ... from + N - 1 of the lane of this thread in r[0 ... N - 1];
  *                                            from has the first lane of the warp; asynchronous
- *   store(to, r), waitStores()               the same in the other direction
+ *   store(to, r), waitStores()               the same in the other direction. The 32 threads of a warp execute the same
+ *                                            loads, stores and waits, with the same addresses (9.7.18.8.3 to 9.7.18.8.5)
  *   startPhases(at)                          the counter of the commits, in 8 bytes of shared memory; by one thread
  *   commit(at)                               marks the end of the products of a phase; asynchronous, as the products
  *   waitProducts(at, phase)                  for all the products before the commit number phase (0, 1, ...). Every thread
@@ -683,8 +687,9 @@ inline constexpr bool reportIOps =
 // ---- The DPP -----------------------------------------------------------------------------------------------------------
 
 /* The keys of a tile of K and V in a call that does not say it (TILE_KEYS), from the DEPTH of its products (32: elements of
- * 1 byte, 16: of 2 bytes) and its HEAD_DIM. Tiles of 128 keys need half as many waits and barriers. But with 2-byte elements
- * and a HEAD_DIM of 128 they fill 160 KB of shared memory, so that only one block fits on an SM: there a tile has 64 keys. */
+ * 1 byte, 16: of 2 bytes) and its HEAD_DIM. Tiles of 128 keys need half as many waits and barriers. But with 2-byte
+ * elements and a HEAD_DIM of 128 they fill 160 KB of shared memory, so that only one block fits on an SM: there a tile has
+ * 64 keys. */
 FK_HOST_DEVICE_CNST int flashAttentionTmemTileKeys(const int depth, const int headDim) {
     return depth == 16 && headDim == 128 ? 64 : 128;
 }
@@ -714,7 +719,7 @@ public:
     static_assert(TILE_KEYS == 0 || TILE_KEYS == 64 || TILE_KEYS == 128, "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128");
 
     static constexpr int DEPTH = attention_tmem_detail::ProductsCheck<Products>::DEPTH;
-    static constexpr int THREADS = 128, TILE_Q = 128;
+    static constexpr int THREADS = 128, WARP = 32, TILE_Q = 128;
     static constexpr int TILE_KV = TILE_KEYS != 0 ? TILE_KEYS : flashAttentionTmemTileKeys(DEPTH, HEAD_DIM);
     // The columns of S in registers at a time
     static constexpr int SCORE_PART = SCORE_COLUMNS != 0 ? SCORE_COLUMNS : TILE_KV;
@@ -836,14 +841,25 @@ private:
     }
 
     // ---- The softmax of one tile, for the row of this thread
-    template <bool EDGE>
-    FK_HOST_DEVICE_STATIC float score(const float product, const int row, const int key, const int endKey,
-                                      const Softmax& softmax) {
-        if constexpr (EDGE) {
-            return make_tuple(product, row, key, key >= endKey) | get<SM::SCORE_EDGE>(softmax);
-        } else {
-            return make_tuple(product, row, key) | get<SM::SCORE>(softmax);
+    // Turns the products of the row with N keys, from firstKey on, into their scores. EDGE: only the first keysOfRow of
+    // these keys are inside the shape
+    template <bool EDGE, int N>
+    FK_HOST_DEVICE_STATIC void setScores(float (&s)[N], const int row, const int firstKey,
+                                         [[maybe_unused]] const int keysOfRow, const Softmax& softmax) {
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            if constexpr (EDGE) {
+                s[j] = make_tuple(s[j], row, firstKey + j, j >= keysOfRow) | get<SM::SCORE_EDGE>(softmax);
+            } else {
+                s[j] = make_tuple(s[j], row, firstKey + j) | get<SM::SCORE>(softmax);
+            }
         }
+    }
+    template <int N>
+    FK_HOST_DEVICE_STATIC float largest(const float (&s)[N], float max, const Softmax& softmax) {
+        #pragma unroll
+        for (int j = 0; j < N; ++j) max = make_tuple(max, s[j]) | get<SM::MAX>(softmax);
+        return max;
     }
     template <bool EDGE>
     FK_HOST_DEVICE_STATIC Values probability(const Values s, const float rowMax, const Softmax& softmax) {
@@ -861,14 +877,35 @@ private:
         }
     }
 
-    /* Reads S, updates the maximum and the sum of the row, and stores P. lanes: the tensor memory of the block at the first
-     * lane of the warp. endKey: the keys from it on are outside the shape for this row (read only if EDGE).
-     * With SCORE_PART < TILE_KV the P of a part goes over columns that the second pass has read: the words of the part from
-     * column c on start at c / PACKED. */
+    // The probabilities of N scores, whose columns of S start at column: they are added to sum, and their words go to the
+    // columns of P from column / PACKED on, over S. lanes: the tensor memory of the block at the first lane of the warp
     #pragma nv_exec_check_disable
-    template <bool EDGE, typename Machine>
-    FK_HOST_DEVICE_STATIC void softmaxTile(Machine& machine, const uint32_t lanes, const int row, const int firstKey,
-                                           const int endKey, const Softmax& softmax, float& rowMax, Values& rowSum) {
+    template <bool EDGE, int N, typename Machine>
+    FK_HOST_DEVICE_STATIC void storeProbabilities(Machine& machine, const uint32_t lanes, const int column,
+                                                  const float (&s)[N], const float rowMax, const Softmax& softmax,
+                                                  Values& sum) {
+        uint32_t words[N / PACKED];
+        #pragma unroll
+        for (int w = 0; w < N / PACKED; ++w) {
+            float p[PACKED];
+            #pragma unroll
+            for (int e = 0; e < PACKED; e += NUMBER_OF<Values>) {
+                const Values values = probability<EDGE>(valuesAt<Values>(s, w * PACKED + e), rowMax, softmax);
+                sum = make_tuple(sum, values) | get<SM::SUM>(softmax);
+                setValues(p, e, values);
+            }
+            words[w] = pack(p, softmax);
+        }
+        machine.store(lanes + PROBABILITIES + column / PACKED, words);
+    }
+
+    // A tile whose keys are inside the shape for all the rows of the warp: updates the maximum of the row, stores P and
+    // returns the sum of the probabilities. With SCORE_PART < TILE_KV the P of a part goes over columns that the second pass
+    // has read
+    #pragma nv_exec_check_disable
+    template <typename Machine>
+    FK_HOST_DEVICE_STATIC Values softmaxTile(Machine& machine, const uint32_t lanes, const int row, const int firstKey,
+                                             const Softmax& softmax, float& rowMax) {
         const auto start = NullType{} | get<SM::INIT>(softmax);
         float s[SCORE_PART];
         float tileMax = get<3>(start);
@@ -876,44 +913,71 @@ private:
         for (int c = 0; c < TILE_KV; c += SCORE_PART) {
             machine.load(s, lanes + SCORES + c);
             machine.waitLoads();
-            #pragma unroll
-            for (int j = 0; j < SCORE_PART; ++j) {
-                s[j] = score<EDGE>(s[j], row, firstKey + c + j, endKey, softmax);
-                tileMax = make_tuple(tileMax, s[j]) | get<SM::MAX>(softmax);
-            }
+            setScores<false>(s, row, firstKey + c, SCORE_PART, softmax);
+            tileMax = largest(s, tileMax, softmax);
         }
-        const float newMax = make_tuple(tileMax, rowMax) | get<SM::ROW_MAX>(softmax);
-        const float correction = make_tuple(rowMax, newMax) | get<SM::CORRECTION>(softmax);
-        Values tileSum = get<2>(start);
+        rowMax = make_tuple(tileMax, rowMax) | get<SM::ROW_MAX>(softmax);
+        Values sum = get<2>(start);
         #pragma unroll
         for (int c = 0; c < TILE_KV; c += SCORE_PART) {
             if constexpr (SCORE_PART < TILE_KV) {
                 machine.load(s, lanes + SCORES + c);
                 machine.waitLoads();
+                setScores<false>(s, row, firstKey + c, SCORE_PART, softmax);
             }
-            uint32_t words[SCORE_PART / PACKED];
-            #pragma unroll
-            for (int w = 0; w < SCORE_PART / PACKED; ++w) {
-                float p[PACKED];
-                #pragma unroll
-                for (int e = 0; e < PACKED; e += NUMBER_OF<Values>) {
-                    const int j = w * PACKED + e;
-                    if constexpr (SCORE_PART < TILE_KV) {
-                        s[j] = score<EDGE>(s[j], row, firstKey + c + j, endKey, softmax);
-                        if constexpr (NUMBER_OF<Values> == 2) {
-                            s[j + 1] = score<EDGE>(s[j + 1], row, firstKey + c + j + 1, endKey, softmax);
-                        }
-                    }
-                    const Values values = probability<EDGE>(valuesAt<Values>(s, j), newMax, softmax);
-                    tileSum = make_tuple(tileSum, values) | get<SM::SUM>(softmax);
-                    setValues(p, e, values);
-                }
-                words[w] = pack(p, softmax);
-            }
-            machine.store(lanes + PROBABILITIES + c / PACKED, words);
+            storeProbabilities<false>(machine, lanes, c, s, rowMax, softmax, sum);
         }
-        rowSum = make_tuple(make_tuple(rowSum, correction) | get<SM::RESCALE>(softmax), tileSum) | get<SM::SUM>(softmax);
-        rowMax = newMax;
+        return sum;
+    }
+
+    /* The same for a tile with keys outside the shape. All the rows of the warp have the keys before commonEnd, and the row
+     * of this thread the ones before endKey. The tile is done in parts of 32 keys:
+     * - COMPLETE parts that all the rows have;
+     * - one part with the mask of the row. It is the last one with keys of the warp: in a causal call the first row of a
+     *   warp and the first key of a part are multiples of 32, so that the ends of the 32 rows are in the same part;
+     * - the other parts, outside the shape for all the rows. Their S is not read.
+     * All the threads of a warp have to execute the same loads and stores: commonEnd, which is the same for all of them,
+     * decides the number of parts. Each number has its own code, with the registers for S that it needs. */
+    #pragma nv_exec_check_disable
+    template <int COMPLETE, typename Machine>
+    FK_HOST_DEVICE_STATIC Values softmaxEdgeTile(Machine& machine, const uint32_t lanes, const int row, const int firstKey,
+                                                 const int endKey, const int commonEnd, const Softmax& softmax,
+                                                 float& rowMax) {
+        constexpr int PART = WARP, PARTS = TILE_KV / PART;
+        if constexpr (COMPLETE + 1 < PARTS) {
+            if (firstKey + (COMPLETE + 1) * PART < commonEnd) {
+                return softmaxEdgeTile<COMPLETE + 1>(machine, lanes, row, firstKey, endKey, commonEnd, softmax, rowMax);
+            }
+        }
+        float s[COMPLETE + 1][PART];
+        #pragma unroll
+        for (int n = 0; n <= COMPLETE; ++n) machine.load(s[n], lanes + SCORES + n * PART);
+        machine.waitLoads();
+        const auto start = NullType{} | get<SM::INIT>(softmax);
+        float tileMax = get<3>(start);
+        #pragma unroll
+        for (int n = 0; n < COMPLETE; ++n) {
+            setScores<false>(s[n], row, firstKey + n * PART, PART, softmax);
+            tileMax = largest(s[n], tileMax, softmax);
+        }
+        const int firstOfPart = firstKey + COMPLETE * PART;
+        setScores<true>(s[COMPLETE], row, firstOfPart, endKey - firstOfPart, softmax);
+        tileMax = largest(s[COMPLETE], tileMax, softmax);
+        rowMax = make_tuple(tileMax, rowMax) | get<SM::ROW_MAX>(softmax);
+        Values sum = get<2>(start);
+        #pragma unroll
+        for (int n = 0; n < COMPLETE; ++n) {
+            storeProbabilities<false>(machine, lanes, n * PART, s[n], rowMax, softmax, sum);
+        }
+        storeProbabilities<true>(machine, lanes, COMPLETE * PART, s[COMPLETE], rowMax, softmax, sum);
+        Values sumOutside = get<2>(start);   // not used: the keys outside the shape add nothing to the sum
+        #pragma unroll
+        for (int n = COMPLETE + 1; n < PARTS; ++n) {
+            float outside[PART] = {};        // in the place of S
+            setScores<true>(outside, row, firstKey + n * PART, 0, softmax);
+            storeProbabilities<true>(machine, lanes, n * PART, outside, rowMax, softmax, sumOutside);
+        }
+        return sum;
     }
 
     // ---- The output
@@ -948,11 +1012,11 @@ private:
     #pragma nv_exec_check_disable
     template <typename Machine>
     FK_HOST_DEVICE_STATIC void rescaleOutput(Machine& machine, const uint32_t lanes, const int tiles, const float oldMax,
-                                             const float newMax, const Products& products, const Softmax& softmax) {
+                                             const float newMax, const float correction, const Products& products,
+                                             const Softmax& softmax) {
         if constexpr (!SEPARATE_SUM) {
             if (!machine.anyOfWarp(make_tuple(oldMax, newMax) | get<SM::RESCALE_NEEDED>(softmax))) return;
         }
-        const float correction = make_tuple(oldMax, newMax) | get<SM::CORRECTION>(softmax);
         #pragma unroll
         for (int c = 0; c < HEAD_DIM; c += OUTPUT_COLUMNS) {
             float o[OUTPUT_COLUMNS];
@@ -1005,12 +1069,14 @@ public:
         const auto& pv = get<PR::PV>(products);
         auto machine = std::decay_t<decltype(qk)>::Operation::machine(qk);
         const int thread = machine.thread();
-        const int warp = thread / 32;
+        const int warp = thread / WARP;
         const int plane = machine.blockY();
         // causal: the blocks with the most tiles start first, as in FlashAttentionMmaDPP
         const int firstRow = (details.causal ? machine.gridX() - 1 - machine.blockX() : machine.blockX()) * TILE_Q;
         const int row = firstRow + thread;
+        // The keys inside the shape: before endKey for the row of this thread, before commonEnd for all the rows of its warp
         const int endKey = details.causal ? ::min(details.seqK, row + 1) : details.seqK;
+        const int commonEnd = details.causal ? ::min(details.seqK, firstRow + warp * WARP + 1) : details.seqK;
         const int tiles = tilesOfBlock(details, firstRow);
         const auto* q = qRead.params.data + static_cast<size_t>(plane) * details.seqQ * HEAD_DIM;
         const auto* k = kRead.params.data + static_cast<size_t>(plane) * details.seqK * HEAD_DIM;
@@ -1028,7 +1094,7 @@ public:
         machine.fenceProxies();
         machine.barrier();
         const uint32_t tensor = machine.tensorMemory(tensorAt);
-        const uint32_t lanes = tensor + (static_cast<uint32_t>(warp * 32) << 16);
+        const uint32_t lanes = tensor + (static_cast<uint32_t>(warp * WARP) << 16);
         if (machine.issues()) {
             multiplyQK(qk, tensor, shared, tileOfK(shared, 0));
             machine.commit(phases);
@@ -1047,12 +1113,15 @@ public:
                 copyTile<KVTile>(machine, tileOfV(shared, i + 1), v, firstKey + TILE_KV, details.seqK);
             }
             const float oldMax = rowMax;
-            if (firstKey + TILE_KV > details.seqK || (details.causal && firstKey + TILE_KV - 1 > firstRow)) {
-                softmaxTile<true>(machine, lanes, row, firstKey, endKey, softmax, rowMax, rowSum);
-            } else {
-                softmaxTile<false>(machine, lanes, row, firstKey, endKey, softmax, rowMax, rowSum);
-            }
-            if (i > 0) rescaleOutput(machine, lanes, i, oldMax, rowMax, products, softmax);
+            // All the threads of a warp take the same way, because they have the same commonEnd. The vote is for the
+            // compiler, which does not know that
+            const Values sum =
+                machine.anyOfWarp(commonEnd < firstKey + TILE_KV)
+                    ? softmaxEdgeTile<0>(machine, lanes, row, firstKey, endKey, commonEnd, softmax, rowMax)
+                    : softmaxTile(machine, lanes, row, firstKey, softmax, rowMax);
+            const float correction = make_tuple(oldMax, rowMax) | get<SM::CORRECTION>(softmax);
+            rowSum = make_tuple(make_tuple(rowSum, correction) | get<SM::RESCALE>(softmax), sum) | get<SM::SUM>(softmax);
+            if (i > 0) rescaleOutput(machine, lanes, i, oldMax, rowMax, correction, products, softmax);
             machine.waitStores();
             machine.fenceBeforeBarrier();
             if (more) {

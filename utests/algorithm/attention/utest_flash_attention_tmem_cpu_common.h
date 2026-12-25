@@ -21,7 +21,8 @@
  * The products are emulated. CpuProduct takes the operands of MmaTmem and finds the elements of its matrices as the PTX ISA
  * defines them, with its own decoder of the descriptors. Its machine, CpuMachine, does the asynchronous work either at once
  * or only when a thread waits for it, and it checks the rules of the memories (CpuBlock::wrong): a wait, a fence or a
- * barrier that is left out is found also when the output is right by chance. */
+ * barrier that is left out, or a load of tensor memory that not all the threads of a warp execute, is found also when the
+ * output is right by chance. */
 
 #include "utest_flash_attention_tmem_common.h"
 
@@ -35,6 +36,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <string>
 #include <thread>
@@ -137,6 +139,11 @@ struct CpuBlock {
     std::vector<char> tilesOfFirstProduct;      // for OLD_TILES
     bool moved = false, movedUnfenced = false;  // there are loads or stores before the last barrier
     std::array<bool, THREADS> fencedAfter{};    // the threads with a fenceAfterBarrier after it
+    enum : uint32_t { LOAD, STORE, WAIT_LOADS, WAIT_STORES };
+    using Access = std::array<uint32_t, 3>;     // one of these, and for the first two the address and the columns
+    std::array<std::vector<Access>, THREADS / WARP> accesses;   // the ones of a warp, in their order
+    std::array<size_t, THREADS> executed{};     // how many of them each thread has executed
+    std::array<long, TENSOR_COLUMNS> loads{};   // of a column of the block by a warp, in all the blocks
 
     void start(const int blockX, const int blockY, const int blocksX, const int sharedBytes) {
         x = blockX;
@@ -154,8 +161,11 @@ struct CpuBlock {
         tilesOfFirstProduct.clear();
         moved = movedUnfenced = false;
         fencedAfter.fill(false);
+        for (std::vector<Access>& ofWarp : accesses) ofWarp.clear();
+        executed.fill(0);
     }
     void end() {
+        for (int t = 0; t < THREADS; ++t) needsSameAccess(executed[t] == accesses[t / WARP].size());
         if (allocations != WARP || releases != WARP) wrong("the 32 threads of one warp allocate and release the tensor memory");
         if (!work.empty()) wrong("the end of the block before its products are complete");
     }
@@ -167,6 +177,20 @@ struct CpuBlock {
             return first >= plane.first && first + 16 <= plane.second;
         });
     }
+    // The loads and stores of tensor memory, and the waits for them, are instructions of a warp (.aligned): all its threads
+    // have to execute the same ones. The first thread that comes to one writes it down for the others
+    void needsSameAccess(const bool same) {
+        if (!same) wrong("the threads of a warp execute the same loads, stores and waits");
+    }
+    void access(const Access& mine) {
+        std::vector<Access>& ofWarp = accesses[cpuThread / WARP];
+        const size_t n = executed[cpuThread]++;
+        if (n < ofWarp.size()) return needsSameAccess(ofWarp[n] == mine);
+        ofWarp.push_back(mine);
+        for (uint32_t c = 0; mine[0] == LOAD && c < mine[2]; ++c) ++loads[(mine[1] & 0xffff) - firstColumn + c];
+    }
+    // How many columns of S the warps have loaded: S has the first columns of the block, one for each key of a tile
+    long loadsOfScores(const int tileKeys) const { return std::accumulate(loads.begin(), loads.begin() + tileKeys, 0L); }
     // For the products and the release: the loads and stores of all the threads come before them
     void needsFences() {
         if (movedUnfenced) wrong("products or release after loads or stores without fenceBeforeBarrier");
@@ -340,6 +364,7 @@ class CpuMachine {
             block.wrong("a warp moves the 32 lanes that it can reach");
             return;
         }
+        block.access({ registers ? CpuBlock::LOAD : CpuBlock::STORE, address, static_cast<uint32_t>(count) });
         const size_t column = address & 0xffff;
         for (int c = 0; c < count; ++c) {
             if (block.user[column + c] >= block.waited[id]) block.wrong("a load or a store before waitProducts");
@@ -456,6 +481,7 @@ public:
     void load(float (&r)[N], const uint32_t from) { startMove(r, from, std::vector<uint32_t>(N)); }
     void waitLoads() {
         const Lock lock(block.mutex);
+        block.access({ CpuBlock::WAIT_LOADS, 0, 0 });
         if (leftOut(LeftOut::WAIT_LOADS)) {
             moves.erase(std::remove_if(moves.begin(), moves.end(), [](const Move& move) { return move.registers; }), moves.end());
             return;
@@ -473,6 +499,7 @@ public:
     }
     void waitStores() {
         const Lock lock(block.mutex);
+        block.access({ CpuBlock::WAIT_STORES, 0, 0 });
         if (leftOut(LeftOut::WAIT_STORES)) return;
         finishMoves();
         storing = false;

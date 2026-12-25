@@ -428,6 +428,10 @@ static void runTests() {
         testAttention<128, Bf16>("FA-TMEM GPU bf16 dense d128 b1 s128", 1, 128, 128, false, 215);
         testAttention<128, Bf16>("FA-TMEM GPU bf16 causal d128 b2 s200", 2, 200, 200, true, 216);
         testAttention<128, Bf16>("FA-TMEM GPU bf16 dense d128 ragged s70->s300", 2, 70, 300, false, 217);
+        // causal, with more queries than keys and with fewer: the keys end before the diagonal of the last rows, or after it
+        testAttention<64, Fp8>("FA-TMEM GPU FP8 causal d64 ragged s300->s160", 2, 300, 160, true, 208);
+        testAttention<128, Fp8>("FA-TMEM GPU FP8 causal d128 ragged s130->s333", 2, 130, 333, true, 209);
+        testAttention<128, Bf16>("FA-TMEM GPU bf16 causal d128 ragged s200->s20", 2, 200, 20, true, 218);
         testBand<64, Fp8>("FA-TMEM GPU FP8 bias and window 100, dense d64 s300->s400", 300, 400, false, 100, 221);
         testBand<128, Bf16>("FA-TMEM GPU bf16 bias and window 200, causal d128 s500", 500, 500, true, 200, 222);
         // 90 of these rows have no key

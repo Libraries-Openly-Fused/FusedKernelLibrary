@@ -37,8 +37,8 @@
  *      is found.
  *   2. The output against an oracle in double precision, with the bounds of the tests of FlashAttentionMmaDPP.
  *   3. The rules of the memories.
- *   4. The number of products: a causal call must not execute the tiles above the diagonal, and that can not be seen in the
- *      output.
+ *   4. The number of products, and of the columns of S that are read: a causal call must not execute the tiles above the
+ *      diagonal, nor read the scores that no row of a warp needs, and that can not be seen in the output.
  *   5. The bits of the descriptors and of the instruction words of the real products.
  *   6. The rules themselves: a machine that leaves one of its functions out must be found.
  *   7. The tiles of a call that does not say them.
@@ -163,6 +163,27 @@ static long productsOfCall(const FlashAttentionMmaDetails& details) {
     return tiles * details.batchHeads * (D / DEPTH + TILE_KEYS / DEPTH);
 }
 
+// The columns of S that the warps of a call read. In a tile that all the rows of a warp have completely: all of them, once,
+// or twice if a thread does not have registers for them. In the other tiles once, and only the parts of 32 keys with a key
+// for a row of the warp, but at least one part
+template <int SCORE_COLUMNS, int TILE_KEYS>
+static long loadsOfScoresOfCall(const FlashAttentionMmaDetails& details) {
+    const auto has = [&](const int row, const int key) { return key < details.seqK && (!details.causal || key <= row); };
+    long loads = 0;
+    for (int firstRow = 0; firstRow < details.seqQ; firstRow += 128) {
+        const int lastRow = std::min(firstRow + 128, details.seqQ) - 1;
+        for (int firstKey = 0; has(lastRow, firstKey); firstKey += TILE_KEYS) {
+            for (int warpRow = firstRow; warpRow < firstRow + 128; warpRow += WARP) {
+                const bool complete = has(warpRow, firstKey + TILE_KEYS - 1);    // its first row has the fewest keys
+                int keys = 32;
+                while (keys < TILE_KEYS && has(warpRow + WARP - 1, firstKey + keys)) keys += 32;
+                loads += complete && SCORE_COLUMNS < TILE_KEYS ? 2 * keys : keys;
+            }
+        }
+    }
+    return loads * details.batchHeads;
+}
+
 // One call with SCORE_COLUMNS and TILE_KEYS, early and late, and everything that is checked about it. plain is the output of
 // plainAttention with these TILE_KEYS. sumBits: the bits that the tensor cores keep of D (with fewer than 24 the plain loops,
 // in fp32, are not a reference)
@@ -178,13 +199,17 @@ static void check(const std::string& name, const FlashAttentionMmaDetails& detai
         const double difference = sumBits < 24 ? 0.0 : differences(got, plain).largest;
         const Bounds error = differences(got, exact);
         const long expected = productsOfCall<D, TILE_KEYS, T>(details);
+        const long loads = block.loadsOfScores(TILE_KEYS);
+        const long expectedLoads = loadsOfScoresOfCall<SCORE_COLUMNS, TILE_KEYS>(details);
         std::string what = "largest error " + std::to_string(error.largest) + ", mean " + std::to_string(error.mean) + ", difference to " +
                            "the plain loops " + std::to_string(difference * 1e6) + "e-6, " + std::to_string(block.products) + " products";
         if (block.products != expected) what += " instead of " + std::to_string(expected);
+        what += ", " + std::to_string(loads) + " columns of S read";
+        if (loads != expectedLoads) what += " instead of " + std::to_string(expectedLoads);
         for (const std::string& rule : block.broken) what += "\n     broken rule: " + rule;
         report(name + nameOfTiles<SCORE_COLUMNS, TILE_KEYS>() + (late ? ", late" : ", early"),
                error.largest <= bounds.largest && error.mean <= bounds.mean && difference <= 1e-5 && block.products == expected &&
-                   block.broken.empty(), what);
+                   loads == expectedLoads && block.broken.empty(), what);
     }
 }
 
@@ -214,8 +239,8 @@ static void testAttention(const std::string& name, const int bh, const int seqQ,
     check<D, 32, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
 }
 
-// Scores that depend on the row and the key, with 64 columns of S in registers: a half of a tile of 128 keys, and all the
-// ones of a tile of 64
+// Scores that depend on the row and the key, with 64 columns of S in registers, a half of a tile of 128 keys and all the
+// ones of a tile of 64, and with 32
 template <int D, typename T>
 static void testBand(const std::string& name, const int seqQ, const int seqK, const bool causal, const int window,
                      const unsigned seed) {
@@ -238,6 +263,7 @@ static void testBand(const std::string& name, const int seqQ, const int seqK, co
                                          Exp2ScaledEdgeProbabilityPair::build(scale2));
     check<D, 64, 128>(name + ", pairs", details, q, k, v, pairs, plain, exact, BOUNDS<T>, 24);
     check<D, 64, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
+    check<D, 32, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
 }
 
 /* One key whose score is 8 above the ones of all the others, which have the same v = 1: every output is the weight of the
@@ -297,7 +323,55 @@ static void testSeparateSum(const std::string& name, const int seqQ, const int s
                      BOUNDS<T>, 24, sum);
 }
 
-// A call that does not say its tiles: it has the ones of the call that says TILE_KEYS, with the same output and products
+// The IOps of the edge give the keys outside the shape a mark below all the scores, and only PROBABILITY_EDGE knows it: a
+// probability that PROBABILITY makes from a mark is seen in the output
+struct MarkOutsideScore {
+private:
+    using SelfType = MarkOutsideScore;
+public:
+    FK_STATIC_STRUCT(MarkOutsideScore, SelfType)
+    using Parent = BinaryOperation<Tuple<float, int, int, bool>, float, float, MarkOutsideScore>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& mark) {
+        return get<3>(input) ? mark : get<0>(input);
+    }
+};
+struct ProbabilityWithoutMarks {
+private:
+    using SelfType = ProbabilityWithoutMarks;
+public:
+    struct Params {
+        float scale, mark;
+    };
+    FK_STATIC_STRUCT(ProbabilityWithoutMarks, SelfType)
+    using Parent = BinaryOperation<Tuple<float, float>, Params, float, ProbabilityWithoutMarks>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& params) {
+        return get<0>(input) == params.mark ? 0.f : Exp2ScaledProbability::exec(input, params.scale);
+    }
+};
+static void testMarks(const std::string& name, const int seqQ, const int seqK, const bool causal, const unsigned seed) {
+    using T = __nv_bfloat16;
+    constexpr int D = 64;
+    std::mt19937 rng(seed);
+    const Operand<T> q(randomValues(1, seqQ, D, rng)), k(randomValues(1, seqK, D, rng)), v(randomValues(1, seqK, D, rng));
+    const FlashAttentionMmaDetails details{ 1, seqQ, seqK, causal };
+    const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)), mark = -100.f;   // the scores are inside -64 ... 64
+    const auto add = Add<float, float, float, UnaryType>::build();
+    const auto mul = Mul<float, float, float, UnaryType>::build();
+    const auto softmax = make_tuple(AttentionInit::build(), KeepScore::build(), MarkOutsideScore::build(mark), FMax::build(),
+                                    ScaledRowMax::build(scale2), Exp2Difference::build(), MaxChanged::build(),
+                                    Exp2ScaledProbability::build(scale2), ProbabilityWithoutMarks::build({ scale2, mark }),
+                                    add, mul, PackBf16x2::build(), InvSum::build(), mul);
+    const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
+    const std::vector<float> plain = plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax);
+    const std::vector<float> plain64 = plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax);
+    check<D, 128, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
+}
+
+// A call that does not say its tiles: it has the ones of the call that says TILE_KEYS, with the same output, products and
+// loads
 template <int D, int TILE_KEYS, typename T>
 static void testPlainCall(const std::string& name, const unsigned seed) {
     std::mt19937 rng(seed);
@@ -311,6 +385,7 @@ static void testPlainCall(const std::string& name, const unsigned seed) {
         CpuBlock block, expectedBlock;
         const std::vector<float> got = run(block), expected = expectedRun(expectedBlock);
         report(name + what, got == expected && block.products == expectedBlock.products &&
+                                block.loads == expectedBlock.loads &&
                                 block.products == productsOfCall<D, TILE_KEYS, T>(details) && block.broken.empty(),
                std::to_string(block.products) + " products, " + std::to_string(expectedBlock.products) + " with tiles of " +
                    std::to_string(TILE_KEYS) + " keys" + (got == expected ? "" : ", and another output"));
@@ -403,11 +478,18 @@ int launch() {
     testAttention<64, Bf16>("FA-TMEM bf16 causal d64 b2 s256", 2, 256, 256, true, 112);
     testAttention<128, Bf16>("FA-TMEM bf16 dense d128 ragged s130->s300", 1, 130, 300, false, 113);
     testAttention<128, Bf16>("FA-TMEM bf16 causal d128 ragged s300->s200", 2, 300, 200, true, 114);
+    // the keys end after a complete part of 32, in the first part of a tile, and one key after a tile
+    testAttention<64, Fp8>("FA-TMEM FP8 causal d64 ragged s300->s160", 1, 300, 160, true, 126);
+    testAttention<64, Bf16>("FA-TMEM bf16 dense d64 ragged s67->s224", 1, 67, 224, false, 127);
+    testAttention<128, Bf16>("FA-TMEM bf16 causal d128 ragged s200->s20", 1, 200, 20, true, 128);
+    testAttention<128, Fp8>("FA-TMEM FP8 causal d128 ragged s260->s129", 1, 260, 129, true, 129);
     testBand<64, Fp8>("FA-TMEM FP8 bias and window 100, dense d64 s300->s400", 300, 400, false, 100, 115);
     testBand<128, Bf16>("FA-TMEM bf16 bias and window 200, causal d128 s500", 500, 500, true, 200, 116);
     // 90 of these rows have no key
     testBand<64, Fp8>("FA-TMEM FP8 bias and window 60, dense d64 s300->s150", 300, 150, false, 60, 124);
     testBand<64, Bf16>("FA-TMEM bf16 bias and window 60, causal d64 s300->s150", 300, 150, true, 60, 125);
+    testMarks("FA-TMEM bf16 marks for the keys outside, dense d64 s67->s333", 67, 333, false, 130);
+    testMarks("FA-TMEM bf16 marks for the keys outside, causal d64 s300->s200", 300, 200, true, 131);
     testSeparateSum<64, Fp8>("FA-TMEM FP8 the tiles added by an IOp, dense d64 s67->s500", 67, 500, false, 117);
     testSeparateSum<128, Fp8>("FA-TMEM FP8 the tiles added by an IOp, causal d128 s300", 300, 300, true, 118);
     testSeparateSum<128, Bf16>("FA-TMEM bf16 the tiles added by an IOp, causal d128 s200", 200, 200, true, 119);
