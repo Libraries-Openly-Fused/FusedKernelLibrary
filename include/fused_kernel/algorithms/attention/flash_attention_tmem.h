@@ -707,7 +707,8 @@ private:
 public:
     FK_STATIC_STRUCT(FlashAttentionTmemDPP, SelfType)
     static constexpr ParArch PAR_ARCH = ParArch::GPU_NVIDIA;
-    static_assert(HEAD_DIM == 64 || HEAD_DIM == 128, "FlashAttentionTmemDPP: HEAD_DIM is 64 or 128");
+    static constexpr bool HEAD_DIM_IS_VALID = HEAD_DIM == 64 || HEAD_DIM == 128;
+    static_assert(HEAD_DIM_IS_VALID, "FlashAttentionTmemDPP: HEAD_DIM is 64 or 128");
     static_assert(SCORE_COLUMNS == 0 || SCORE_COLUMNS == 32 || SCORE_COLUMNS == 64 || SCORE_COLUMNS == 128,
                   "FlashAttentionTmemDPP: SCORE_COLUMNS is 32, 64 or 128");
     static_assert(TILE_KEYS == 0 || TILE_KEYS == 64 || TILE_KEYS == 128, "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128");
@@ -763,7 +764,8 @@ private:
     FK_HOST_DEVICE_STATIC void copyPieces(Machine& machine, const uint32_t tile, const char* firstByte,
                                           [[maybe_unused]] const int rowsLeft) {
         constexpr int STEP_B = THREADS * 16, STEP_ROWS = STEP_B / Tile::ROW_B;
-        static_assert(STEP_ROWS % 8 == 0, "FlashAttentionTmemDPP: the pieces of a thread have different swizzles");
+        static_assert(!HEAD_DIM_IS_VALID || STEP_ROWS % 8 == 0,
+                      "FlashAttentionTmemDPP: the pieces of a thread have different swizzles");
         const int from = machine.thread() * 16;
         const int row = from / Tile::ROW_B;
         const uint32_t to = tile + Tile::swizzled(row, from % Tile::ROW_B);
