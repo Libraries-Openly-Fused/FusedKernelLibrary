@@ -35,7 +35,19 @@ set(ATTENTION_CHECK_MESSAGE_19 "FlashAttentionDPP: a softmax step IOp must take 
 set(ATTENTION_CHECK_MESSAGE_20 "FlashAttentionDPP needs a Write IOp of float for the output")
 set(ATTENTION_CHECK_MESSAGE_21 "FlashAttentionMmaDPP: the SCORE IOp must take Tuple")
 set(ATTENTION_CHECK_MESSAGE_22 "FlashAttentionMmaDPP without IOp types chooses its tiles")
-set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)
+set(ATTENTION_CHECK_MESSAGE_23 "FlashAttentionMmaDPP: a product operation must declare the k of its fragments")
+set(ATTENTION_CHECK_MESSAGE_24 "FlashAttentionMmaDPP: the QK\\^T product and the P V product must have the same DEPTH")
+set(ATTENTION_CHECK_MESSAGE_25 "FlashAttentionMmaDPP: a COPY staging copies the bytes of a PerThreadRead")
+set(ATTENTION_CHECK_MESSAGE_26 "FlashAttentionMmaDPP: a COPY staging copies the bytes of a PerThreadRead")
+set(ATTENTION_CHECK_MESSAGE_27 "FlashAttentionMmaDPP: with products of DEPTH 32, Q_STAGING and KV_STAGING are COPY")
+set(ATTENTION_CHECK_MESSAGE_28 "FlashAttentionMmaDPP: a softmax step IOp must take Tuple")
+set(ATTENTION_CHECK_MESSAGE_29 "HEAD_DIM must be a multiple of 64 with products of DEPTH 32")
+set(ATTENTION_CHECK_MESSAGE_30 "FlashAttentionMmaSplitKVDPP has no products of DEPTH 32")
+set(ATTENTION_CHECK_MESSAGE_31 "MmaM16N8K32E4m3 needs sm_89 or newer")
+set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+# The executions with FP8 products are compiled for sm_89, whatever the build is for (they never run): for an older GPU they
+# would have the error of 31 as well. 31 is compiled for sm_87 to get it.
+set(ATTENTION_CHECK_FP8_EXECUTIONS 24 25 26 27 28 29 30)
 
 # An executable built from utest_flash_attention_check.h for CUDA, with the compile definitions DEFINITIONS, not part of
 # "all" and without a test that runs it
@@ -55,6 +67,11 @@ if (CMAKE_CUDA_COMPILER AND ENABLE_CUDA)
     foreach(EXECUTION ${ATTENTION_CHECK_WRONG_EXECUTIONS})
         set(TARGET_NAME_EXT "utest_flash_attention_check_wrong${EXECUTION}_cu")
         add_attention_check_target("${TARGET_NAME_EXT}" "FKL_ATTENTION_CHECK_WRONG=${EXECUTION}")
+        if (EXECUTION IN_LIST ATTENTION_CHECK_FP8_EXECUTIONS)
+            set_target_properties(${TARGET_NAME_EXT} PROPERTIES CUDA_ARCHITECTURES 89)
+        elseif (EXECUTION EQUAL 31)
+            set_target_properties(${TARGET_NAME_EXT} PROPERTIES CUDA_ARCHITECTURES 87)
+        endif()
         add_test(NAME ${TARGET_NAME_EXT}_rejected
                  COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR} -DTARGET=${TARGET_NAME_EXT}
                          -DCONFIG=$<CONFIG> "-DMESSAGE=${ATTENTION_CHECK_MESSAGE_${EXECUTION}}"

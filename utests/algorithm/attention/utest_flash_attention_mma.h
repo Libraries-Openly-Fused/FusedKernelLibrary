@@ -37,7 +37,7 @@
 
 using namespace fk;
 
-/* FlashAttentionMmaDPP (mma.sync m16n8k16 on bf16 tensor cores) receives every operation on the data as an IOp: the reads
+/* FlashAttentionMmaDPP (mma.sync on bf16 or FP8 tensor cores) receives every operation on the data as an IOp: the reads
  * of Q, K and V and their stages, the two products, the steps of the online softmax and the output. The tests give it the
  * IOps of the usual attention (attention_operations.h) and others, and check it against
  *   1. a double-precision CPU oracle, evaluated on the values the kernel's tensor cores read (bf16-rounded inputs, and
@@ -47,7 +47,8 @@ using namespace fk;
  * against the oracle is that of a bf16 product (up to about 1.2e-3 in these cases), not the 1e-7 of the fp32 SIMT kernel;
  * the tolerance is a bound that a real indexing, masking or softmax bug exceeds by a wide margin (those give errors of
  * order 1e-1 to 1). The kernels need sm_80 or newer (ldmatrix, cp.async, bf16 mma): on an older device the test prints a
- * message and succeeds. */
+ * message and succeeds. The FP8 products (mma.sync m16n8k32 on e4m3) need sm_89 or newer: their tests are compiled only if
+ * every architecture of the build has them, and otherwise the test prints that they were left out. */
 
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -190,7 +191,8 @@ static void checkShortType(const std::string& name, Stream& stream, const FlashA
                            const KR& k, const VR& v, const Stages& stages, const Products& products, const Softmax& softmax,
                            const std::vector<float>& full) {
     using ShortDPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QS, KVS>;
-    const FlashAttentionMmaTiles tiles = ShortDPP::build_details(details).tiles;
+    constexpr int DEPTH = attention_mma_detail::DepthOfProducts<Products>::value;
+    const FlashAttentionMmaTiles tiles = ShortDPP::template build_details<DEPTH>(details).tiles;
     if (tiles.blockQ != BQ || tiles.blockKV != BKV || tiles.numWarps != NW) {
         std::cout << "FAIL " << name << ": the short type chose " << tiles.blockQ << "x" << tiles.blockKV << "x"
                   << tiles.numWarps << ", expected " << BQ << "x" << BKV << "x" << NW << std::endl;
@@ -387,6 +389,7 @@ private:
     using SelfType = TwiceMma;
 public:
     FK_STATIC_STRUCT(TwiceMma, SelfType)
+    static constexpr int DEPTH = MmaM16N8K16Bf16::DEPTH;
     using Parent = UnaryOperation<Tuple<uint4, uint2, float4>, float4, TwiceMma>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
@@ -802,9 +805,9 @@ template <typename... Tiles>
 static std::vector<FlashAttentionMmaTiles> tilesOf(const TypeList<Tiles...>&) {
     return { FlashAttentionMmaTiles{Tiles::BLOCK_Q, Tiles::BLOCK_KV, Tiles::NUM_WARPS}... };
 }
-template <int HEAD_DIM, AttentionStaging KVS>
+template <int HEAD_DIM, AttentionStaging KVS, int DEPTH = 16>
 static void testAutomaticTiles(const std::string& staging) {
-    const std::vector<FlashAttentionMmaTiles> listed = tilesOf(attention_mma_detail::AutomaticTiles<HEAD_DIM, KVS>{});
+    const std::vector<FlashAttentionMmaTiles> listed = tilesOf(attention_mma_detail::AutomaticTiles<HEAD_DIM, KVS, DEPTH>{});
     std::vector<size_t> reached(listed.size(), 0);
     size_t outside = 0;
     const unsigned char anyMask = 1;
@@ -818,7 +821,7 @@ static void testAutomaticTiles(const std::string& staging) {
                         sparse.maskBQ = maskBlock;
                         sparse.maskBKV = maskBlock;
                     }
-                    const FlashAttentionMmaTiles t = flashAttentionMmaTiles<HEAD_DIM, KVS>(bh, seqQ, causal, sparse);
+                    const FlashAttentionMmaTiles t = flashAttentionMmaTiles<HEAD_DIM, KVS, DEPTH>(bh, seqQ, causal, sparse);
                     bool found = false;
                     for (size_t i = 0; i < listed.size(); ++i) {
                         if (t.blockQ == listed[i].blockQ && t.blockKV == listed[i].blockKV && t.numWarps == listed[i].numWarps) {
@@ -842,6 +845,9 @@ static void testAutomaticTilesOfHeadDim() {
     testAutomaticTiles<HEAD_DIM, AttentionStaging::COPY>("COPY");
     testAutomaticTiles<HEAD_DIM, AttentionStaging::COPY_THEN_STAGE>("COPY_THEN_STAGE");
     testAutomaticTiles<HEAD_DIM, AttentionStaging::REGISTERS>("REGISTERS");
+    if constexpr (HEAD_DIM % 64 == 0) {
+        testAutomaticTiles<HEAD_DIM, AttentionStaging::COPY, 32>("COPY, products of DEPTH 32");
+    }
 }
 
 // What must throw, before any launch: tiles outside AutomaticTiles (std::logic_error), and through the short type the
@@ -980,6 +986,178 @@ static void testMmaScaledProduct(const double tol) {
            2 * tol);
 }
 
+// ---- FP8: both products on e4m3 tensor cores (MmaM16N8K32E4m3) ----------------------------------------------------------
+
+// Whether every architecture that this file is compiled for has the FP8 product (__CUDA_ARCH_LIST__: 890 for sm_89)
+constexpr bool fp8ProductCompiles() {
+#if defined(__CUDA_ARCH_LIST__)
+    for (const int arch : { __CUDA_ARCH_LIST__ }) {
+        if (arch < 890) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Values in e4m3 with one scale for all of them, so that the largest |x| becomes largestFp8 (e4m3 ends at 448): the bytes
+// for the kernel, and their exact values as doubles for the oracle
+struct Fp8Data {
+    std::vector<__nv_fp8_e4m3> bits;
+    std::vector<double> d;
+    float scale = 1.f;
+    explicit Fp8Data(const std::vector<float>& x, const float largestFp8 = 448.f) : bits(x.size()), d(x.size()) {
+        float largest = 0.f;
+        for (const float e : x) largest = std::max(largest, std::abs(e));
+        scale = largest / largestFp8;
+        for (size_t i = 0; i < x.size(); ++i) {
+            bits[i].__x = __nv_cvt_float_to_fp8(x[i] / scale, __NV_SATFINITE, __NV_E4M3);
+            d[i] = static_cast<double>(static_cast<float>(bits[i])) * scale;
+        }
+    }
+};
+
+/* The usual attention with both products in FP8, Q, K and V in e4m3 with one scale each: the full type of the tiles
+ * against the oracle of the dequantised values, and the short type, which must choose these tiles, bitwise equal to it.
+ * With window > 0, a causal sliding window: the block mask of 64 x 64 blocks skips the tiles outside it, and the score IOps
+ * mask the keys inside the others. The output is a * o + b, the epilogue fused with the final IOp. */
+template <int HEAD_DIM, int BQ, int BKV>
+static void checkMmaFp8(const std::string& name, const Fp8Data& hq, const Fp8Data& hk, const Fp8Data& hv, const int bh,
+                        const int seqQ, const int seqK, const bool causal, const int window, const float a, const float b,
+                        const double tol, const double meanTol) {
+    std::vector<double> dref;
+    const int limit = window > 0 ? window : seqQ + seqK;
+    cpuAttention(hq.d, hk.d, hv.d, dref, bh, seqQ, seqK, HEAD_DIM, 1.0 / std::sqrt((double)HEAD_DIM), causal,
+                 [&](const double s, const int i, const int j) { return i - j >= limit ? -INFINITY : s; });
+    const DeviceBuffer<__nv_fp8_e4m3> bq(hq.bits), bk(hk.bits), bv(hv.bits);
+    const std::vector<unsigned char> mask = window > 0 ? makeSlidingWindowBlockMask(bh, seqQ, seqK, window, 64, 64)
+                                                       : std::vector<unsigned char>(1, 1);
+    const DeviceBuffer<unsigned char> dmask(mask);
+    FlashAttentionMmaDetails details{bh, seqQ, seqK, causal};
+    if (window > 0) details.sparse = BlockSparsity{dmask.ptr, (seqQ + 63) / 64, (seqK + 63) / 64, 64, 64};
+
+    const auto q = makeAttentionRead<__nv_fp8_e4m3>(bq.ptr, bh, seqQ, HEAD_DIM);
+    const auto k = makeAttentionRead<__nv_fp8_e4m3>(bk.ptr, bh, seqK, HEAD_DIM);
+    const auto v = makeAttentionRead<__nv_fp8_e4m3>(bv.ptr, bh, seqK, HEAD_DIM);
+    const auto products = make_tuple(MmaM16N8K32E4m3::build(), MmaM16N8K32E4m3::build());
+    // the scales of Q and K are in the scale of the softmax, the one of V in the factor of a row
+    const float scale2 = rsqrtf(static_cast<float>(HEAD_DIM)) * LOG2E * hq.scale * hk.scale;
+    const WindowParams win{1.f, limit};
+    const auto add = Add<float, float, float, UnaryType>::build();
+    const auto mul = Mul<float, float, float, UnaryType>::build();
+    const auto probability = Exp2ScaledEdgeProbability::build(scale2);   // on every tile: the window masks inside them
+    const auto softmax = make_tuple(AttentionInit::build(), WindowScore::build(win), WindowEdgeScore::build(win),
+                                    FMax::build(), ScaledShiftedRowMax::build({scale2, 8.f}), Exp2Difference::build(),
+                                    MaxChanged::build(), probability, probability, add, mul, PackE4m3x4::build(),
+                                    InvSum::build().then(Mul<float>::build(hv.scale)),
+                                    mul.then(Mul<float>::build(a)).then(Add<float>::build(b)));
+    DeviceBuffer<float> o(dref.size());
+    Stream stream;
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        stream, details, q, k, v, noStages(), products, softmax, floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+    double sum = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) sum += std::abs((double)got[i] - ((double)a * dref[i] + b));
+    report(name, maxError(got, dref, a, b), tol * a);
+    report(name + ", mean error", sum / static_cast<double>(got.size()), meanTol * a);
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        name, stream, details, q, k, v, noStages(), products, softmax, got);
+}
+
+/* Random inputs. The bound of the largest error: rounding to e4m3 changes a probability by at most 1/17 of it, and
+ * |v| <= 1, so an output is off by less than 0.0625. The mean error is far smaller, because the errors of many keys cancel
+ * (between 3.8e-4 and 1.8e-3 in these cases, on an RTX 5050 and an RTX 4090): its bound finds what the first one hides. */
+template <int HEAD_DIM, int BQ, int BKV>
+static void testMmaFp8(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
+                       const unsigned seed, const int window = 0, const float a = 1.f, const float b = 0.f) {
+    std::mt19937 rng(seed);
+    const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
+    const Fp8Data hq(Bf16Data(nQ, rng).f), hk(Bf16Data(nK, rng).f), hv(Bf16Data(nK, rng).f);
+    checkMmaFp8<HEAD_DIM, BQ, BKV>(name, hq, hk, hv, bh, seqQ, seqK, causal, window, a, b, 0.0625, 4e-3);
+}
+
+/* One key far above all the others: its score is 8, the ones of the other keys are 0. Each of these has a probability of
+ * 2^-11.5 relative to the maximum, which e4m3 rounds to 0, but together they have much of the weight: 26 % for 1023 others,
+ * 58 % for 4095. Its v is 0 and theirs is 1, so the output is that weight. It needs the shift of ScaledShiftedRowMax:
+ * without it the output is 0.
+ * All the products of the P V sum are equal: 0.0859375, the shifted probability in e4m3, times largestV, the e4m3 value of
+ * v = 1. The error is small only if the sum keeps all their bits: 14 for 1023 products of 22 (largestV = 256), 19 for 4095
+ * of 38.5 (largestV = 448). */
+template <int HEAD_DIM, int BQ, int BKV>
+static void testMmaFp8PeakedRow(const std::string& name, const int seqK, const float largestV) {
+    static_assert(HEAD_DIM == 64, "the score of ones and ones is sqrt(HEAD_DIM) = 8");
+    const int seqQ = 64;
+    std::vector<float> q((size_t)seqQ * HEAD_DIM, 1.f), k((size_t)seqK * HEAD_DIM, 0.f), v((size_t)seqK * HEAD_DIM, 1.f);
+    std::fill(k.begin(), k.begin() + HEAD_DIM, 1.f);
+    std::fill(v.begin(), v.begin() + HEAD_DIM, 0.f);
+    checkMmaFp8<HEAD_DIM, BQ, BKV>(name, Fp8Data(q), Fp8Data(k), Fp8Data(v, largestV), 1, seqQ, seqK, false, 0, 1.f, 0.f,
+                                   4e-3, 4e-3);
+}
+
+// A B + C of one FP8 product, minus C, where every element of A and of B is 1: 32, if the sum loses nothing
+template <typename Product>
+__global__ void keptOfOnesKernel(const float c, float* const kept) {
+    constexpr uint32_t ONES = 0x38383838u;   // four times 1 in e4m3
+    const float4 d = Product::exec(make_tuple(make_uint4(ONES, ONES, ONES, ONES), make_uint2(ONES, ONES),
+                                              make_float4(c, c, c, c)));
+    kept[threadIdx.x] = d.x - c;
+}
+
+// The significant bits that the sum of the FP8 product has on this GPU, measured: it loses a product of 1 when it is
+// 2^bits. The comment of MmaM16N8K32E4m3 has the results of two GPUs
+template <typename Product>
+static int significantBitsOfSum() {
+    const DeviceBuffer<float> kept(32);
+    int bits = 0;
+    for (; bits < 32; ++bits) {
+        keptOfOnesKernel<Product><<<1, 32>>>(std::ldexp(1.f, bits), kept.ptr);
+        gpuErrchk(cudaGetLastError());
+        if (kept.download() != std::vector<float>(32, 32.f)) break;
+    }
+    return bits;
+}
+
+// The pack of P on known values: 256 and 448 are e4m3 values, 1000 saturates, 2^-9 is the smallest one, half of it and
+// 1.0625 are ties, rounded to the even neighbour
+static void testPackE4m3x4() {
+    const uint32_t large = PackE4m3x4::exec(make_tuple(256.f, 448.f, 1000.f, 0.001953125f));
+    const uint32_t small = PackE4m3x4::exec(make_tuple(-1.f, 0.f, 0.0009765625f, 1.0625f));
+    const bool ok = large == 0x017e7e78u && small == 0x380000b8u;
+    std::cout << (ok ? "ok   " : "FAIL ") << "PackE4m3x4: 0x" << std::hex << large << " 0x" << small << std::dec << std::endl;
+    failures += ok ? 0 : 1;
+}
+
+// The tests above are templates and this one too, so that no FP8 kernel is instantiated when COMPILES is false
+template <bool COMPILES>
+static void testFp8Products() {
+    if constexpr (COMPILES) {
+        testMmaFp8<64, 64, 128>("FA-MMA FP8 dense d64 b2 s512", 2, 512, 512, false, 81);
+        testMmaFp8<64, 64, 128>("FA-MMA FP8 dense d64 ragged s67/s333", 2, 67, 333, false, 82);
+        testMmaFp8<64, 64, 64>("FA-MMA FP8 causal d64 ragged s301", 2, 301, 301, true, 83);
+        testMmaFp8<64, 64, 128>("FA-MMA FP8 causal d64 b1 s4096", 1, 4096, 4096, true, 84);
+        testMmaFp8<128, 64, 64>("FA-MMA FP8 dense d128 ragged s70/s300", 2, 70, 300, false, 85);
+        testMmaFp8<128, 64, 64>("FA-MMA FP8 causal d128 b2 s200", 2, 200, 200, true, 86);
+        testMmaFp8<128, 64, 128>("FA-MMA FP8 dense d128 b1 s2048->s260", 1, 2048, 260, false, 87);
+        testMmaFp8<256, 64, 64>("FA-MMA FP8 causal d256 b1 s130", 1, 130, 130, true, 88);
+        testMmaFp8<64, 64, 64>("FA-MMA FP8 block mask 64x64, window 100, causal d64 b2 s512", 2, 512, 512, true, 89, 100);
+        testMmaFp8<128, 64, 64>("FA-MMA FP8 epilogue o*2+0.5, dense d128 b2 s96", 2, 96, 96, false, 90, 0, 2.f, 0.5f);
+        testMmaFp8PeakedRow<64, 64, 128>("FA-MMA FP8 one key 8 above 1023 others, d64", 1024, 256.f);
+        const int bits = significantBitsOfSum<MmaM16N8K32E4m3>();
+        std::cout << "FA-MMA FP8: the sum of the FP8 product has " << bits << " significant bits on this GPU" << std::endl;
+        if (bits >= 24) {   // as many as fp32
+            testMmaFp8PeakedRow<64, 64, 128>("FA-MMA FP8 one key 8 above 4095 others, d64", 4096, 448.f);
+        } else {
+            std::cout << "FA-MMA FP8 one key 8 above 4095 others, d64: LEFT OUT on this GPU, its sum needs 19 bits"
+                      << std::endl;
+        }
+    } else {
+        std::cout << "FA-MMA FP8: LEFT OUT at compile time, this test is compiled for a GPU older than sm_89, which has no FP8 "
+                     "tensor cores" << std::endl;
+    }
+}
+
 int launch() {
     int device = 0, major = 0;
     gpuErrchk(cudaGetDevice(&device));
@@ -1023,7 +1201,10 @@ int launch() {
     testAutomaticTilesOfHeadDim<96>();
     testAutomaticTilesOfHeadDim<128>();
     testAutomaticTilesOfHeadDim<160>();
+    testAutomaticTilesOfHeadDim<192>();
     testMmaShortThrows();
+    testPackE4m3x4();
+    testFp8Products<fp8ProductCompiles()>();
     if (failures == 0) { return 0; }
     std::cout << failures << " FlashAttentionMmaDPP check(s) FAILED" << std::endl;
     return -1;
