@@ -219,6 +219,15 @@ public:
 // On sm_89 and sm_12x it is one FP8 product (QMMA.16832). For the data-center GPUs from sm_90 to sm_110 the compiler
 // emulates it, without a warning: it converts the operands to fp16 and makes two half-precision products (HMMA.16816).
 // The result is right there, but it is not computed in FP8.
+// How much of the sum A B + C is kept depends on the GPU. The PTX manual (version 9.5, section 9.7.16.5.14) says "at least
+// single precision". Measured here, with products of known values:
+//   RTX 5050 (sm_120): nothing is lost that fp32 would keep.
+//   RTX 4090 (sm_89): the sum has 14 significant bits. What a product has below them is cut off, also among the 32
+//     products of one mma. Products of 1, added to 0 one mma after the other, reach 16384 and stay there.
+// Published, not measured here: FP8 products on an H800 (Hopper) keep "around 14 bits" (DeepSeek-V3 report, arXiv
+// 2412.19437, section 3.3.2). This operation is emulated on Hopper, see above.
+// Sums of thousands of products of one sign can need more. For them the caller can pass another product operation, for
+// example one that adds the result of every mma in fp32.
 template <typename T>
 struct MmaM16N8K32Fp8 {
 private:

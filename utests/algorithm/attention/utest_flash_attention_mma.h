@@ -1000,16 +1000,16 @@ constexpr bool fp8ProductCompiles() {
 #endif
 }
 
-// Values in e4m3 with one scale for all of them, max|x| / 448: the bytes for the kernel, and their exact values as doubles
-// for the oracle
+// Values in e4m3 with one scale for all of them, so that the largest |x| becomes largestFp8 (e4m3 ends at 448): the bytes
+// for the kernel, and their exact values as doubles for the oracle
 struct Fp8Data {
     std::vector<__nv_fp8_e4m3> bits;
     std::vector<double> d;
     float scale = 1.f;
-    explicit Fp8Data(const std::vector<float>& x) : bits(x.size()), d(x.size()) {
+    explicit Fp8Data(const std::vector<float>& x, const float largestFp8 = 448.f) : bits(x.size()), d(x.size()) {
         float largest = 0.f;
         for (const float e : x) largest = std::max(largest, std::abs(e));
-        scale = largest / 448.f;
+        scale = largest / largestFp8;
         for (size_t i = 0; i < x.size(); ++i) {
             bits[i].__x = __nv_cvt_float_to_fp8(x[i] / scale, __NV_SATFINITE, __NV_E4M3);
             d[i] = static_cast<double>(static_cast<float>(bits[i])) * scale;
@@ -1068,7 +1068,7 @@ static void checkMmaFp8(const std::string& name, const Fp8Data& hq, const Fp8Dat
 
 /* Random inputs. The bound of the largest error: rounding to e4m3 changes a probability by at most 1/17 of it, and
  * |v| <= 1, so an output is off by less than 0.0625. The mean error is far smaller, because the errors of many keys cancel
- * (between 3.8e-4 and 1.8e-3 in these cases, on an RTX 5050): its bound finds what the first one would hide. */
+ * (between 3.8e-4 and 1.8e-3 in these cases, on an RTX 5050 and an RTX 4090): its bound finds what the first one hides. */
 template <int HEAD_DIM, int BQ, int BKV>
 static void testMmaFp8(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
                        const unsigned seed, const int window = 0, const float a = 1.f, const float b = 0.f) {
@@ -1078,17 +1078,45 @@ static void testMmaFp8(const std::string& name, const int bh, const int seqQ, co
     checkMmaFp8<HEAD_DIM, BQ, BKV>(name, hq, hk, hv, bh, seqQ, seqK, causal, window, a, b, 0.0625, 4e-3);
 }
 
-/* One key far above all the others: its score is 8, the ones of the other 4095 keys are 0. Each of these has a probability
- * of 2^-11.5 relative to the maximum, which e4m3 rounds to 0, but together they have 58 % of the weight. Its v is 0 and
- * theirs is 1, so the output is that weight. It needs the shift of ScaledShiftedRowMax: without it the output is 0. */
+/* One key far above all the others: its score is 8, the ones of the other keys are 0. Each of these has a probability of
+ * 2^-11.5 relative to the maximum, which e4m3 rounds to 0, but together they have much of the weight: 26 % for 1023 others,
+ * 58 % for 4095. Its v is 0 and theirs is 1, so the output is that weight. It needs the shift of ScaledShiftedRowMax:
+ * without it the output is 0.
+ * All the products of the P V sum are equal: 0.0859375, the shifted probability in e4m3, times largestV, the e4m3 value of
+ * v = 1. The error is small only if the sum keeps all their bits: 14 for 1023 products of 22 (largestV = 256), 19 for 4095
+ * of 38.5 (largestV = 448). */
 template <int HEAD_DIM, int BQ, int BKV>
-static void testMmaFp8PeakedRow(const std::string& name) {
+static void testMmaFp8PeakedRow(const std::string& name, const int seqK, const float largestV) {
     static_assert(HEAD_DIM == 64, "the score of ones and ones is sqrt(HEAD_DIM) = 8");
-    const int seqQ = 64, seqK = 4096;
+    const int seqQ = 64;
     std::vector<float> q((size_t)seqQ * HEAD_DIM, 1.f), k((size_t)seqK * HEAD_DIM, 0.f), v((size_t)seqK * HEAD_DIM, 1.f);
     std::fill(k.begin(), k.begin() + HEAD_DIM, 1.f);
     std::fill(v.begin(), v.begin() + HEAD_DIM, 0.f);
-    checkMmaFp8<HEAD_DIM, BQ, BKV>(name, Fp8Data(q), Fp8Data(k), Fp8Data(v), 1, seqQ, seqK, false, 0, 1.f, 0.f, 4e-3, 4e-3);
+    checkMmaFp8<HEAD_DIM, BQ, BKV>(name, Fp8Data(q), Fp8Data(k), Fp8Data(v, largestV), 1, seqQ, seqK, false, 0, 1.f, 0.f,
+                                   4e-3, 4e-3);
+}
+
+// A B + C of one FP8 product, minus C, where every element of A and of B is 1: 32, if the sum loses nothing
+template <typename Product>
+__global__ void keptOfOnesKernel(const float c, float* const kept) {
+    constexpr uint32_t ONES = 0x38383838u;   // four times 1 in e4m3
+    const float4 d = Product::exec(make_tuple(make_uint4(ONES, ONES, ONES, ONES), make_uint2(ONES, ONES),
+                                              make_float4(c, c, c, c)));
+    kept[threadIdx.x] = d.x - c;
+}
+
+// The significant bits that the sum of the FP8 product has on this GPU, measured: it loses a product of 1 when it is
+// 2^bits. The comment of MmaM16N8K32E4m3 has the results of two GPUs
+template <typename Product>
+static int significantBitsOfSum() {
+    const DeviceBuffer<float> kept(32);
+    int bits = 0;
+    for (; bits < 32; ++bits) {
+        keptOfOnesKernel<Product><<<1, 32>>>(std::ldexp(1.f, bits), kept.ptr);
+        gpuErrchk(cudaGetLastError());
+        if (kept.download() != std::vector<float>(32, 32.f)) break;
+    }
+    return bits;
 }
 
 // The pack of P on known values: 256 and 448 are e4m3 values, 1000 saturates, 2^-9 is the smallest one, half of it and
@@ -1115,7 +1143,15 @@ static void testFp8Products() {
         testMmaFp8<256, 64, 64>("FA-MMA FP8 causal d256 b1 s130", 1, 130, 130, true, 88);
         testMmaFp8<64, 64, 64>("FA-MMA FP8 block mask 64x64, window 100, causal d64 b2 s512", 2, 512, 512, true, 89, 100);
         testMmaFp8<128, 64, 64>("FA-MMA FP8 epilogue o*2+0.5, dense d128 b2 s96", 2, 96, 96, false, 90, 0, 2.f, 0.5f);
-        testMmaFp8PeakedRow<64, 64, 128>("FA-MMA FP8 one key 8 above 4095 others, d64");
+        testMmaFp8PeakedRow<64, 64, 128>("FA-MMA FP8 one key 8 above 1023 others, d64", 1024, 256.f);
+        const int bits = significantBitsOfSum<MmaM16N8K32E4m3>();
+        std::cout << "FA-MMA FP8: the sum of the FP8 product has " << bits << " significant bits on this GPU" << std::endl;
+        if (bits >= 24) {   // as many as fp32
+            testMmaFp8PeakedRow<64, 64, 128>("FA-MMA FP8 one key 8 above 4095 others, d64", 4096, 448.f);
+        } else {
+            std::cout << "FA-MMA FP8 one key 8 above 4095 others, d64: LEFT OUT on this GPU, its sum needs 19 bits"
+                      << std::endl;
+        }
     } else {
         std::cout << "FA-MMA FP8: LEFT OUT at compile time, this test is compiled for a GPU older than sm_89, which has no FP8 "
                      "tensor cores" << std::endl;
