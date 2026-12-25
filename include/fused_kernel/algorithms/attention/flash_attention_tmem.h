@@ -756,17 +756,21 @@ public:
 
 private:
     // ---- The copies: 128 threads copy 2048 consecutive bytes, 16 each, and then the next ones. The rows past the end of
-    // the sequence are zeros
+    // the sequence are zeros. 2048 bytes are 8 rows or a multiple of them, and the swizzle repeats every 8 rows, so all the
+    // pieces of a thread are swizzled like its first one
     #pragma nv_exec_check_disable
     template <typename Tile, bool WHOLE, typename Machine>
     FK_HOST_DEVICE_STATIC void copyPieces(Machine& machine, const uint32_t tile, const char* firstByte,
                                           [[maybe_unused]] const int rowsLeft) {
+        constexpr int STEP_B = THREADS * 16, STEP_ROWS = STEP_B / Tile::ROW_B;
+        static_assert(STEP_ROWS % 8 == 0, "FlashAttentionTmemDPP: the pieces of a thread have different swizzles");
+        const int from = machine.thread() * 16;
+        const int row = from / Tile::ROW_B;
+        const uint32_t to = tile + Tile::swizzled(row, from % Tile::ROW_B);
         #pragma unroll
-        for (int n = 0; n < Tile::BYTES / 16 / THREADS; ++n) {
-            const int from = (n * THREADS + machine.thread()) * 16;
-            const int row = from / Tile::ROW_B;
-            const bool inside = WHOLE || row < rowsLeft;
-            machine.copy(tile + Tile::swizzled(row, from % Tile::ROW_B), firstByte + (inside ? from : 0), inside);
+        for (int n = 0; n < Tile::BYTES / STEP_B; ++n) {
+            const bool inside = WHOLE || row + n * STEP_ROWS < rowsLeft;
+            machine.copy(to + n * STEP_ROWS * Tile::LINE_B, firstByte + (inside ? from + n * STEP_B : 0), inside);
         }
     }
     #pragma nv_exec_check_disable
