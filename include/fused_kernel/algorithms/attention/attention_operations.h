@@ -26,7 +26,8 @@
 // one FFMA and one ex2.approx per score. The IOps that use the scale hold it already multiplied by log2(e):
 //   init             AttentionInit                      NullType -> Tuple<float, float, float, float>: the start of
 //                                                       the products' accumulators, the output's, the sums and the maxima
-//   products         MmaM16N8K16Bf16                    Tuple<uint4, uint2, float4> -> float4: one mma.sync (QK^T, P V)
+//   products         MmaM16N8K16Bf16                    Tuple<uint4, uint2, float4> -> float4: one mma.sync (QK^T, P V).
+//                                                       Its DEPTH, the k of its fragments, gives the DPP the layout
 //   score            KeepScore, MaskOutsideScore        Tuple<float, int, int> -> float (interior tiles), and
 //                                                       Tuple<float, int, int, bool> -> float (tiles that cross the shape:
 //                                                       the bool says the position is outside it)
@@ -44,6 +45,15 @@
 //                                                       words); PerThreadWrite<ND::_3D, float2> for a float output
 //   stages           TokenDequantStage<int8_t>,         8 staged bytes of K or V with one fp32 scale per token -> 8
 //                    TokenDequantStage<__nv_fp8_e4m3>   bf16 (uint4); PackBf16x2 for the register schedule
+//
+// The same attention in FP8: both products on e4m3 tensor cores (sm_89 or newer), Q, K and V in e4m3 with one scale per
+// tensor (value = e4m3 * scale) and never converted to bf16, the softmax in fp32. Four of the IOps change:
+//   products         MmaM16N8K32E4m3                    one mma.sync m16n8k32 on e4m3 operands, DEPTH 32
+//   row max          ScaledShiftedRowMax                fmaxf(tile maximum * scale - shift, running maximum); scale =
+//                                                       logit scale * log2(e) * scale of Q * scale of K (the scale of
+//                                                       the probabilities too), shift = 8 (see the operation)
+//   pack P           PackE4m3x4                         four probabilities as one word of 4 e4m3 (the A operand of P V)
+//   normalizer       InvSum.then(Mul<float>::build(scale of V))
 //
 // The IOps of FlashAttentionDPP (SIMT, one warp per query row, natural base): AttentionInit; MulAccumulate (acc + a * b)
 // as both products; ScaleScore; AttnMax (attnMaxF); ExpDifference (attnExpF(a - b)) as the correction and the
@@ -172,11 +182,14 @@ public:
 // on the registers of one thread: A the 4 registers of a 16 x 16 bf16 fragment, B the 2 of a 16 x 8 one, C and the result
 // the 4 floats of a 16 x 8 fp32 one, in the layout of the PTX ISA. mma.sync is a warp instruction: only the device pass
 // emits it, and the host pass, which FKL's __host__ __device__ operator| needs, returns C and is never called.
+// Every product operation declares DEPTH, the k of its fragments (16 or 32). FlashAttentionMmaDPP lays out the operands
+// for it: the k of a fragment is 32 bytes, so the elements have 2 bytes with DEPTH 16 and 1 byte with DEPTH 32.
 struct MmaM16N8K16Bf16 {
 private:
     using SelfType = MmaM16N8K16Bf16;
 public:
     FK_STATIC_STRUCT(MmaM16N8K16Bf16, SelfType)
+    static constexpr int DEPTH = 16;
     using Parent = UnaryOperation<Tuple<uint4, uint2, float4>, float4, MmaM16N8K16Bf16>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
@@ -196,6 +209,47 @@ public:
 #endif
     }
 };
+
+#if __has_include(<cuda_fp8.h>)
+// The same product on FP8 operands: Tuple<A, B, C> -> A B + C, one mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
+// on the registers of one thread: A the 4 registers of a 16 x 32 e4m3 fragment, B the 2 of a 32 x 8 one, C and the result
+// as in MmaM16N8K16Bf16. Use it as MmaM16N8K32E4m3; T is the element type, __nv_fp8_e4m3.
+// It needs sm_89 or newer. Using it for an older GPU fails with the static_assert of exec, and that is why the operation
+// is a template: a program that only includes this header compiles for every GPU.
+// On sm_89 and sm_12x it is one FP8 product (QMMA.16832). For the data-center GPUs from sm_90 to sm_110 the compiler
+// emulates it, without a warning: it converts the operands to fp16 and makes two half-precision products (HMMA.16816).
+// The result is right there, but it is not computed in FP8.
+template <typename T>
+struct MmaM16N8K32Fp8 {
+private:
+    using SelfType = MmaM16N8K32Fp8<T>;
+public:
+    FK_STATIC_STRUCT(MmaM16N8K32Fp8, SelfType)
+    static constexpr int DEPTH = 32;
+    using Parent = UnaryOperation<Tuple<uint4, uint2, float4>, float4, MmaM16N8K32Fp8<T>>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        static_assert(std::is_same_v<T, __nv_fp8_e4m3>, "MmaM16N8K32Fp8<T>: T is __nv_fp8_e4m3");
+#if defined(__CUDA_ARCH__)
+        static_assert(sizeof(T) == 1 && __CUDA_ARCH__ >= 890,
+                      "MmaM16N8K32E4m3 needs sm_89 or newer: older GPUs have no FP8 tensor cores");
+        const uint4 a = get<0>(input);
+        const uint2 b = get<1>(input);
+        const float4 c = get<2>(input);
+        float4 d;
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                     : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+                     : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
+                       "f"(c.x), "f"(c.y), "f"(c.z), "f"(c.w));
+        return d;
+#else
+        return get<2>(input);
+#endif
+    }
+};
+using MmaM16N8K32E4m3 = MmaM16N8K32Fp8<__nv_fp8_e4m3>;
+#endif
 
 // The score of an interior tile: Tuple<score, query row, key column> -> the score as it is (the scale is applied by the
 // row maximum and the probability)
@@ -249,6 +303,30 @@ public:
     DECLARE_BINARY_PARENT
     FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& scale) {
         return fmaxf(get<0>(input) * scale, get<1>(input));
+    }
+};
+
+// The new maximum of a row, lowered by shift: Tuple<maximum of the raw scores of the tile, running maximum> ->
+// fmaxf(tile * scale - shift, running). The probabilities 2^(score * scale - maximum) are then 2^shift times the ones
+// relative to the maximum of the row, with no operation per score. The sum of the row has the same factor, so it cancels
+// in output / sum.
+// An FP8 product needs it, because P becomes e4m3 (PackE4m3x4): its largest value is 448 and its smallest is 2^-9. A
+// probability relative to the maximum of its row is at most 1, so shift = 8 gives the largest power of two that cannot
+// saturate, and keeps the probabilities down to 2^-18. Normalised ones would be lost: over 8192 keys they are 2^-13 on
+// average.
+struct ScaledShiftedRowMaxParams {
+    float scale;
+    float shift;
+};
+struct ScaledShiftedRowMax {
+private:
+    using SelfType = ScaledShiftedRowMax;
+public:
+    FK_STATIC_STRUCT(ScaledShiftedRowMax, SelfType)
+    using Parent = BinaryOperation<Tuple<float, float>, ScaledShiftedRowMaxParams, float, ScaledShiftedRowMax>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& params) {
+        return fmaxf(fmaf(get<0>(input), params.scale, -params.shift), get<1>(input));
     }
 };
 
@@ -365,6 +443,28 @@ public:
         return r;
     }
 };
+
+#if __has_include(<cuda_fp8.h>)
+// Four floats as one word of 4 e4m3, the first in the low byte, rounded to nearest and saturated to the finite values:
+// Tuple<float, float, float, float> -> uint32_t (the probabilities as the A operand of an FP8 P V)
+struct PackE4m3x4 {
+private:
+    using SelfType = PackE4m3x4;
+public:
+    FK_STATIC_STRUCT(PackE4m3x4, SelfType)
+    using Parent = UnaryOperation<Tuple<float, float, float, float>, uint32_t, PackE4m3x4>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        // Two casts of two values. The constructor of __nv_fp8x4_e4m3 from a float4 gives the same bits with one instruction
+        // less, but the attention kernel of HEAD_DIM 128 is 1 % slower with it (RTX 5050, BKV 128).
+        const uint32_t low = __nv_cvt_float2_to_fp8x2(make_float2(get<0>(input), get<1>(input)),
+                                                      __NV_SATFINITE, __NV_E4M3);
+        const uint32_t high = __nv_cvt_float2_to_fp8x2(make_float2(get<2>(input), get<3>(input)),
+                                                       __NV_SATFINITE, __NV_E4M3);
+        return low | (high << 16);
+    }
+};
+#endif
 
 // A pair of adjacent outputs as one bf16x2 word, rounded to nearest: float2 -> uint32_t (fused before a write of the
 // words of a bf16 output)
