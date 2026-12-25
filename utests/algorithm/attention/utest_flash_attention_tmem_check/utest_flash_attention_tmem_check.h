@@ -36,8 +36,10 @@
 //   23. the products of tcgen05 compiled for sm_89, which does not have it
 //   24. TILE_KEYS 32
 //   25. tiles of 64 keys with 128 columns of S in registers
+//   26. the pair forms with a SUM for one value
+//   27. the IOps for one value with the pair form of the NORMALIZER
 // Without a macro this file is the test of the correct types and of the arguments that must throw. With
-// FKL_ATTENTION_TMEM_CHECK_WRONG=1 to 25 it holds only the WRONG execution, which must not compile (CMakeLists.txt of this
+// FKL_ATTENTION_TMEM_CHECK_WRONG=1 to 27 it holds only the WRONG execution, which must not compile (CMakeLists.txt of this
 // folder).
 #define __ONLY_CU__ // This file is only generated and compiled with nvcc, not with the host compiler
 #include <tests/main.h>
@@ -148,6 +150,18 @@ namespace fk {
     } // namespace attention_tmem_detail
 } // namespace fk
 
+// How many of the IOps of a softmax can be the ones of the other kind (for one value, for pairs) in a call that is right:
+// none, because the seven IOps that have a pair form are all of one kind
+template <typename Softmax, typename Other, size_t I, size_t... Is>
+constexpr auto withOneOf(std::index_sequence<Is...>)
+    -> fk::Tuple<fk::attention_tmem_detail::ElementOf<Is, std::conditional_t<Is == I, Other, Softmax>>...>;
+template <typename Raw, typename Stages, typename Products, typename Output, typename Softmax, typename Other, size_t... Is>
+constexpr int rightWithOneOf(std::index_sequence<Is...>) {
+    using All = std::make_index_sequence<fk::FlashAttentionMmaSoftmax::SIZE>;
+    return ((fk::attention_tmem_detail::iopsAreValid<Raw, Raw, Raw, Stages, Products,
+                                                     decltype(withOneOf<Softmax, Other, Is>(All{})), Output> ? 1 : 0) + ...);
+}
+
 static int failures = 0;
 template <typename Call>
 static void expectThrow(const std::string& what, const Call& call) {
@@ -204,13 +218,37 @@ int launch() {
     const auto normalizer = fk::InvSum::build();
     const auto softmax = fk::make_tuple(init, score, scoreEdge, maxOp, rowMax, correction, changed, probability,
                                         probabilityEdge, sum, mul, pack, normalizer, mul);
-    (void)softmax; (void)products;
+    // the same with the pair forms
+    const auto pairs = fk::make_tuple(fk::AttentionInitPair::build(), score, scoreEdge, maxOp, rowMax, correction, changed,
+                                      fk::Exp2ScaledProbabilityPair::build(1.f),
+                                      fk::Exp2ScaledEdgeProbabilityPair::build(1.f), fk::AddPair::build(),
+                                      fk::MulPair::build(), pack, fk::InvSumPair::build(), fk::MulPair::build());
+    (void)softmax; (void)products; (void)pairs;
 
 #if FKL_ATTENTION_TMEM_CHECK_WRONG == 0
     using Raw = std::decay_t<decltype(raw)>;
     using Full = fk::FlashAttentionTmemDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, Raw, Raw, Raw, std::decay_t<decltype(stages)>,
                                            std::decay_t<decltype(products)>, std::decay_t<decltype(softmax)>,
                                            std::decay_t<decltype(output)>, 32>;
+    using SM = fk::FlashAttentionMmaSoftmax;
+    using Stages = std::decay_t<decltype(stages)>;
+    using Two = std::decay_t<decltype(products)>;
+    using Output = std::decay_t<decltype(output)>;
+    using Single = std::decay_t<decltype(softmax)>;
+    using Pairs = std::decay_t<decltype(pairs)>;
+    using WithPairForm = std::index_sequence<SM::INIT, SM::PROBABILITY, SM::PROBABILITY_EDGE, SM::SUM, SM::RESCALE,
+                                             SM::NORMALIZER, SM::FINAL>;
+    static_assert(fk::attention_tmem_detail::iopsAreValid<Raw, Raw, Raw, Stages, Two, Single, Output> &&
+                  fk::attention_tmem_detail::iopsAreValid<Raw, Raw, Raw, Stages, Two, Pairs, Output>);
+    static_assert(rightWithOneOf<Raw, Stages, Two, Output, Single, Pairs>(WithPairForm{}) == 0 &&
+                  rightWithOneOf<Raw, Stages, Two, Output, Pairs, Single>(WithPairForm{}) == 0,
+                  "IOps of both kinds in one softmax");
+    static_assert(rightWithOneOf<Raw, Stages, Two, Output, Pairs, Single>(std::index_sequence<SM::SCORE, SM::MAX>{}) == 2,
+                  "the other IOps are the same in both kinds");
+    // the tiles that the library chooses, from the DEPTH of the products (32 for 1 byte, 16 for 2) and HEAD_DIM
+    static_assert(fk::flashAttentionTmemTileKeys(32, 64) == 128 && fk::flashAttentionTmemTileKeys(32, 128) == 128 &&
+                  fk::flashAttentionTmemTileKeys(16, 64) == 128 && fk::flashAttentionTmemTileKeys(16, 128) == 64);
+
     const TmemCheckNotAnIOp no{};
     run<Short>(details, no, no, no, no, no, no, no);
 
@@ -237,6 +275,14 @@ int launch() {
     // the third product
     const auto three = fk::make_tuple(product, product, sum);
     expectThrow("a block-sparse mask, three products", [&] { run<Short>(masked, raw, raw, raw, stages, three, softmax, output); });
+    // the pair forms, also as the third product, which does not depend on the softmax
+    const auto threePairs = fk::make_tuple(product, product, fk::AddPair::build());
+    expectThrow("a block-sparse mask, pair forms",
+                [&] { run<Short>(masked, raw, raw, raw, stages, products, pairs, output); });
+    expectThrow("splits, three products and pair forms",
+                [&] { run<Short>(split, raw, raw, raw, stages, threePairs, pairs, output); });
+    expectThrow("no keys, a pair form only as the third product",
+                [&] { run<Short>(noKeys, raw, raw, raw, stages, threePairs, softmax, output); });
     return failures == 0 ? 0 : -1;
 #elif FKL_ATTENTION_TMEM_CHECK_WRONG == 1
     run<fk::FlashAttentionTmemDPP<fk::ParArch::GPU_NVIDIA, 96>>(details, raw, raw, raw, stages, products, softmax, output);
@@ -310,6 +356,15 @@ int launch() {
 #elif FKL_ATTENTION_TMEM_CHECK_WRONG == 25
     run<fk::FlashAttentionTmemDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, void, void, void, void, void, void, void, 128, 64>>(
         details, raw, raw, raw, stages, products, softmax, output);
+#elif FKL_ATTENTION_TMEM_CHECK_WRONG == 26
+    run<Short>(details, raw, raw, raw, stages, products,
+               fk::make_tuple(fk::AttentionInitPair::build(), score, scoreEdge, maxOp, rowMax, correction, changed,
+                              fk::Exp2ScaledProbabilityPair::build(1.f), fk::Exp2ScaledEdgeProbabilityPair::build(1.f), sum,
+                              fk::MulPair::build(), pack, fk::InvSumPair::build(), fk::MulPair::build()), output);
+#elif FKL_ATTENTION_TMEM_CHECK_WRONG == 27
+    run<Short>(details, raw, raw, raw, stages, products,
+               fk::make_tuple(init, score, scoreEdge, maxOp, rowMax, correction, changed, probability, probabilityEdge, sum,
+                              mul, pack, fk::InvSumPair::build(), mul), output);
 #endif
     return 0;
 }

@@ -46,7 +46,10 @@
  * With FKL_TEST_TCGEN05 defined, in a build for sm_100a, sm_103a or sm_110a, the checks run on the GPU. Every build runs them
  * also on the CPU, on the emulated machine of utest_flash_attention_tmem_cpu_common.h: the threads execute the same code,
  * because it uses only the product and the functions of its machine. That run tests the checks. All of them pass on a right
- * machine, and for every assumption there is a machine on which it is false, and its check must find it. */
+ * machine, and for every assumption there is a machine on which it is false, and its check must find it.
+ *
+ * The last check is another one: it compares the pair forms of the IOps with the ones for one value, and it runs on any GPU,
+ * also in a build without FKL_TEST_TCGEN05. */
 
 // Integers from -2 to 2. Both types have them, and a sum of 128 products of them has at most 10 bits: a result that is not
 // exact is wrong, also on tensor cores that keep few bits
@@ -798,8 +801,8 @@ static BlocksOnGpu runBlocks(int& mostThatFit) {
     const auto product = TimedProduct<T, KEEPS_PERMIT>::build(times.ptr);
     const auto products = make_tuple(product, product);
     const float scale2 = LOG2E / std::sqrt(static_cast<float>(D));
-    const auto softmax = softmaxOf<T>(scale2, 1.f, KeepScore::build(), MaskOutsideScore::build(),
-                                      Exp2ScaledProbability::build(scale2));
+    const auto softmax = softmaxOfPairs<T>(scale2, 1.f, KeepScore::build(), MaskOutsideScore::build(),
+                                           Exp2ScaledProbabilityPair::build(scale2));
     const auto output = PerThreadWrite<ND::_3D, float2>::build(RawPtr<ND::_3D, float2>{
         reinterpret_cast<float2*>(o.ptr), PtrDims<ND::_3D>(D / 2, details.seqQ, details.batchHeads, 1, D * sizeof(float)) });
     using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, std::decay_t<decltype(read)>, std::decay_t<decltype(read)>,
@@ -827,6 +830,132 @@ static Result testBlocks() {
                  " %, the barriers " + number(100.0 * blocks.barriers) + " %" };
 }
 #endif
+
+// ---- The pair forms of the IOps ------------------------------------------------------------------------------------------
+
+/* The IOps of the softmax have pair forms because sm_100 and sm_103 have fp32 instructions for two values. Do they give the
+ * bits of the IOps for one value, and are they faster? For the second question a block computes the same fma twice, one
+ * value at a time and two at a time. The other GPUs have no such instructions: there a pair is two of them, and the cycles
+ * are the same. */
+static const std::string PAIR_FORMS = "the pair forms give the bits of the IOps for one value",
+                         OF_PAIR_FORMS = "AttentionInitPair to InvSumPair (attention_operations.h)";
+
+// Thread i compares the results for the values 2 i and 2 i + 1 of x, and of y for the sums. different: how many threads find
+// another bit in the probability, in the one of a tile that crosses the shape, in the sum and in the product with a factor
+static __global__ void comparePairs(const float* x, const float* y, const int n, const float scale, int* different) {
+    const int i = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    const float a = x[i], b = x[i + 1], c = y[i], d = y[i + 1];
+    const float2 ab = make_float2(a, b);
+    const float2 pairs[] = { Exp2ScaledProbabilityPair::exec(make_tuple(ab, c), scale),
+                             Exp2ScaledEdgeProbabilityPair::exec(make_tuple(ab, c), scale),
+                             AddPair::exec(make_tuple(ab, make_float2(c, d))), MulPair::exec(make_tuple(ab, c)) };
+    const float2 expected[] = {
+        make_float2(Exp2ScaledProbability::exec(make_tuple(a, c), scale),
+                    Exp2ScaledProbability::exec(make_tuple(b, c), scale)),
+        make_float2(Exp2ScaledEdgeProbability::exec(make_tuple(a, c), scale),
+                    Exp2ScaledEdgeProbability::exec(make_tuple(b, c), scale)),
+        make_float2(Add<float, float, float, UnaryType>::exec(make_tuple(a, c)),
+                    Add<float, float, float, UnaryType>::exec(make_tuple(b, d))),
+        make_float2(Mul<float, float, float, UnaryType>::exec(make_tuple(a, c)),
+                    Mul<float, float, float, UnaryType>::exec(make_tuple(b, c)))
+    };
+    const auto isOther = [](const float u, const float w) {
+        return __float_as_uint(u) != __float_as_uint(w) && !(isnan(u) && isnan(w));
+    };
+    for (int r = 0; r < 4; ++r) {
+        if (isOther(pairs[r].x, expected[r].x) || isOther(pairs[r].y, expected[r].y)) atomicAdd(different + r, 1);
+    }
+}
+
+// v a + b for two values: with one fma for both, if the compiler has it for this GPU, or with two
+template <bool PAIR>
+static __device__ float2 fmaOfTwo(const float2 v, const float a, const float b) {
+#if defined(FK_HAS_FFMA2)
+    if constexpr (PAIR) return __ffma2_rn(v, make_float2(a, a), make_float2(b, b));
+    else
+#endif
+    return make_float2(fmaf(v.x, a, b), fmaf(v.y, a, b));
+}
+
+// The cycles of every thread for FMA_STEPS fma of each of its FMA_VALUES values: v = v a + b
+constexpr int FMA_VALUES = 16, FMA_STEPS = 1024;
+template <bool PAIRS>
+static __global__ void timeFma(const float a, const float b, float* values, long long* cycles) {
+    float v[FMA_VALUES];
+    for (int j = 0; j < FMA_VALUES; ++j) v[j] = values[threadIdx.x * FMA_VALUES + j];
+    // the values are in registers before the clock is read, and the clock is read after the last fma
+    const auto waitForValues = [&v] {
+        #pragma unroll
+        for (int j = 0; j < FMA_VALUES; ++j) asm volatile("" :: "f"(v[j]));
+    };
+    // The first round loads the instructions, the second one counts: both have to be the same code
+    #pragma unroll 1
+    for (int round = 0; round < 2; ++round) {
+        waitForValues();
+        __syncthreads();
+        const long long start = clock64();
+        #pragma unroll 8
+        for (int n = 0; n < FMA_STEPS; ++n) {
+            #pragma unroll
+            for (int j = 0; j < FMA_VALUES; j += 2) {
+                const float2 r = fmaOfTwo<PAIRS>(make_float2(v[j], v[j + 1]), a, b);
+                v[j] = r.x;
+                v[j + 1] = r.y;
+            }
+        }
+        waitForValues();
+        cycles[threadIdx.x] = clock64() - start;
+    }
+    for (int j = 0; j < FMA_VALUES; ++j) values[threadIdx.x * FMA_VALUES + j] = v[j];
+}
+
+static Result testPairForms() {
+    // Scores and maxima as the ones of an attention, some of them outside the shape, and any other float
+    constexpr int N = 1 << 21;
+    std::mt19937 rng(10);
+    std::uniform_real_distribution<float> scores(-1000.f, 1000.f);
+    std::vector<float> x(N), y(N);
+    for (int i = 0; i < N; ++i) {
+        const uint32_t bits[] = { static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()) };
+        if (i % 4 < 2) {
+            x[i] = rng() % 8 == 0 ? -FLT_MAX : scores(rng);
+            y[i] = scores(rng) * 0.02f;
+        } else {
+            std::memcpy(&x[i], &bits[0], sizeof(float));
+            std::memcpy(&y[i], &bits[1], sizeof(float));
+        }
+    }
+    const DeviceBuffer<float> deviceX(x), deviceY(y);
+    const DeviceBuffer<int> different(std::vector<int>(4, 0));
+    comparePairs<<<N / 2 / THREADS, THREADS>>>(deviceX.ptr, deviceY.ptr, N, 0.02f, different.ptr);
+    // The same values one at a time and in pairs, on one SM
+    std::vector<float> start(static_cast<size_t>(THREADS) * FMA_VALUES);
+    for (float& value : start) value = scores(rng);
+    const DeviceBuffer<float> single(start), paired(start);
+    const DeviceBuffer<long long> cyclesOfSingle(THREADS), cyclesOfPaired(THREADS);
+    timeFma<false><<<1, THREADS>>>(0.999f, 0.001f, single.ptr, cyclesOfSingle.ptr);
+    timeFma<true><<<1, THREADS>>>(0.999f, 0.001f, paired.ptr, cyclesOfPaired.ptr);
+    gpuErrchk(cudaDeviceSynchronize());
+    gpuErrchk(cudaGetLastError());
+    const std::vector<int> count = different.download();
+    const bool sameFma = single.download() == paired.download();
+    const auto longest = [](const std::vector<long long>& c) { return *std::max_element(c.begin(), c.end()); };
+    const long long one = longest(cyclesOfSingle.download()), two = longest(cyclesOfPaired.download());
+    std::string text;
+    const char* const names[] = { "probability", "edge probability", "sum", "product with a factor" };
+    for (int r = 0; r < 4; ++r) {
+        if (count[r] != 0) {
+            text += std::to_string(count[r]) + " of " + std::to_string(N / 2) + " pairs differ in the " + names[r] + ", ";
+        }
+    }
+    if (!sameFma) text += "the fma differ, ";
+    const int ratio = static_cast<int>(1000.0 * static_cast<double>(two) / static_cast<double>(one) + 0.5);
+    text += std::to_string(FMA_VALUES * FMA_STEPS) + " fma of a thread take " + std::to_string(one) +
+            " cycles one at a time and " + std::to_string(two) + " in pairs, " + std::to_string(ratio / 1000) + "." +
+            std::to_string(1000 + ratio % 1000).substr(1) + " of them";
+    return { sameFma && std::all_of(count.begin(), count.end(), [](const int c) { return c == 0; }), text };
+}
 
 // ---- The list of the checks -------------------------------------------------------------------------------------------------
 
@@ -934,6 +1063,7 @@ static std::vector<Check<Place>> allChecks() {
                      using C = std::decay_t<decltype(c)>;
                      return testBlocks<typename C::Type, C::HEAD_DIM, 64>();
                  });
+        checks.push_back({ PAIR_FORMS, OF_PAIR_FORMS, [](Place&) { return testPairForms(); } });
     }
 #endif
     return checks;
@@ -1097,6 +1227,14 @@ static void testChecks() {
 int launch() {
 #if defined(FKL_TEST_TCGEN05)
     failures += runOnGpu();
+#else
+    int gpus = 0;
+    if (cudaGetDeviceCount(&gpus) == cudaSuccess && gpus > 0) {
+        const Result result = testPairForms();
+        report("FA-TMEM instructions: " + PAIR_FORMS, result.ok, result.text);
+    } else {
+        std::cout << "FA-TMEM instructions: LEFT OUT, there is no GPU: " << PAIR_FORMS << std::endl;
+    }
 #endif
     testChecks();
     if (failures == 0) { return 0; }

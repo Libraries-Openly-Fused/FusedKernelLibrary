@@ -116,7 +116,7 @@ static std::vector<float> randomValues(const int bh, const int seq, const int d,
 // The change of a score of the oracle, with the row and the key
 using ScoreChange = std::function<double(double, int, int)>;
 
-// softmax(Q K^T / sqrt(D)) V in double precision
+// softmax(Q K^T / sqrt(D)) V in double precision; zeros for a row without keys (all its scores -INFINITY)
 template <int D>
 static std::vector<double> oracle(const FlashAttentionMmaDetails& details, const std::vector<double>& q,
                                   const std::vector<double>& k, const std::vector<double>& v, const ScoreChange& change) {
@@ -135,6 +135,7 @@ static std::vector<double> oracle(const FlashAttentionMmaDetails& details, const
                 s[key] = change ? change(dot / std::sqrt(static_cast<double>(D)), row, key) : dot / std::sqrt(static_cast<double>(D));
                 largest = std::max(largest, s[key]);
             }
+            if (largest == -INFINITY) continue;
             for (int key = 0; key < end; ++key) {
                 const double p = std::exp(s[key] - largest);
                 sum += p;
@@ -150,6 +151,10 @@ static std::vector<double> oracle(const FlashAttentionMmaDetails& details, const
 
 // Scores that depend on their position, to check the row and the key that the DPP gives to the score IOps: bias times the
 // distance from the diagonal is added to them, and the keys at a distance of window or more are masked
+//
+// Their scale is a power of two. Then the score of a masked key, -FLT_MAX, times the scale is exactly the maximum of a row
+// that has no key, and 2^(score * scale - maximum) would be 1: only the edge probability gives the 0 of a masked key
+static float nearPowerOfTwo(const float x) { return std::exp2(std::round(std::log2(x))); }
 struct BandParams {
     float bias;
     int window;
@@ -193,6 +198,23 @@ static auto softmaxOf(const float scale2, const float scaleV, const Score& score
         return make_tuple(AttentionInit::build(), score, scoreEdge, FMax::build(), ScaledRowMax::build(scale2),
                           Exp2Difference::build(), MaxChanged::build(), probability, edgeProbability, add, mul,
                           PackBf16x2::build(), InvSum::build(), mul);
+    }
+}
+
+// The same with the pair forms of the IOps that work on the values of a row; probability is a pair form too
+template <typename T, typename Score, typename ScoreEdge, typename Probability>
+static auto softmaxOfPairs(const float scale2, const float scaleV, const Score& score, const ScoreEdge& scoreEdge,
+                           const Probability& probability) {
+    const auto edgeProbability = Exp2ScaledEdgeProbabilityPair::build(scale2);
+    if constexpr (sizeof(T) == 1) {
+        return make_tuple(AttentionInitPair::build(), score, scoreEdge, FMax::build(),
+                          ScaledShiftedRowMax::build({ scale2, 8.f }), Exp2Difference::build(), MaxChanged::build(),
+                          probability, edgeProbability, AddPair::build(), MulPair::build(), PackE4m3x4::build(),
+                          InvSumPair::build().then(Mul<float>::build(scaleV)), MulPair::build());
+    } else {
+        return make_tuple(AttentionInitPair::build(), score, scoreEdge, FMax::build(), ScaledRowMax::build(scale2),
+                          Exp2Difference::build(), MaxChanged::build(), probability, edgeProbability, AddPair::build(),
+                          MulPair::build(), PackBf16x2::build(), InvSumPair::build(), MulPair::build());
     }
 }
 

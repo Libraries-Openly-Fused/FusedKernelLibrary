@@ -41,7 +41,9 @@
  *      output.
  *   5. The bits of the descriptors and of the instruction words of the real products.
  *   6. The rules themselves: a machine that leaves one of its functions out must be found.
- * All of it with tiles of 128 keys and with tiles of 64. */
+ *   7. The tiles of a call that does not say them.
+ * All of it with tiles of 128 keys and with tiles of 64, and 1 to 4 with the IOps for one value and with their pair forms.
+ * With pairs the sum of a row has another order, and that is the only difference to the plain loops. */
 
 // ---- The reference with the same operations ---------------------------------------------------------------------------
 
@@ -186,7 +188,8 @@ static void check(const std::string& name, const FlashAttentionMmaDetails& detai
     }
 }
 
-// The usual attention on random values: S read once and in parts of 32 columns, with both sizes of the tiles
+// The usual attention on random values: S read once and in parts of 32 columns, with both sizes of the tiles, and with IOps
+// for one value and for pairs
 template <int D, typename T>
 static void testAttention(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
                           const unsigned seed) {
@@ -203,6 +206,12 @@ static void testAttention(const std::string& name, const int bh, const int seqQ,
     const std::vector<float> plain64 = plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax);
     check<D, 64, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
     check<D, 32, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                         Exp2ScaledProbabilityPair::build(scale2));
+    check<D, 128, 128>(name + ", pairs", details, q, k, v, pairs, plain, exact, BOUNDS<T>, 24);
+    check<D, 32, 128>(name + ", pairs", details, q, k, v, pairs, plain, exact, BOUNDS<T>, 24);
+    check<D, 64, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
+    check<D, 32, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
 }
 
 // Scores that depend on the row and the key, with 64 columns of S in registers: a half of a tile of 128 keys, and all the
@@ -213,18 +222,22 @@ static void testBand(const std::string& name, const int seqQ, const int seqK, co
     std::mt19937 rng(seed);
     const Operand<T> q(randomValues(1, seqQ, D, rng)), k(randomValues(1, seqK, D, rng)), v(randomValues(1, seqK, D, rng));
     const FlashAttentionMmaDetails details{ 1, seqQ, seqK, causal };
-    const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
+    const float usual = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale, scale2 = nearPowerOfTwo(usual);
     const float bias = 0.02f;   // of a score in the natural base, for each key of distance
     const BandParams band{ bias * LOG2E / scale2, window };
     const auto softmax = softmaxOf<T>(scale2, v.scale, BandScore::build(band), BandEdgeScore::build(band),
                                       Exp2ScaledEdgeProbability::build(scale2));
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, [&](const double s, const int row, const int key) {
-        return std::abs(row - key) >= window ? -INFINITY : s + bias * std::abs(row - key);
+        return std::abs(row - key) >= window ? -INFINITY : s * scale2 / usual + bias * std::abs(row - key);
     });
-    check<D, 64, 128>(name, details, q, k, v, softmax, plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax), exact,
-                      BOUNDS<T>, 24);
-    check<D, 64, 64>(name, details, q, k, v, softmax, plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax), exact,
-                     BOUNDS<T>, 24);
+    const std::vector<float> plain = plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax);
+    const std::vector<float> plain64 = plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax);
+    check<D, 64, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, BandScore::build(band), BandEdgeScore::build(band),
+                                         Exp2ScaledEdgeProbabilityPair::build(scale2));
+    check<D, 64, 128>(name + ", pairs", details, q, k, v, pairs, plain, exact, BOUNDS<T>, 24);
+    check<D, 64, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24);
 }
 
 /* One key whose score is 8 above the ones of all the others, which have the same v = 1: every output is the weight of the
@@ -258,7 +271,8 @@ static void testPeakedRow() {
            "the error is " + std::to_string(error) + ", it has to be seen");
 }
 
-// The third product with tensor cores that lose nothing: the same output as without it, up to the order of the sum
+// The third product with tensor cores that lose nothing: the same output as without it, up to the order of the sum. It is
+// for one value or for pairs whatever the IOps of the softmax are for
 template <int D, typename T>
 static void testSeparateSum(const std::string& name, const int seqQ, const int seqK, const bool causal, const unsigned seed) {
     std::mt19937 rng(seed);
@@ -269,10 +283,44 @@ static void testSeparateSum(const std::string& name, const int seqQ, const int s
                                       Exp2ScaledProbability::build(scale2));
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
     const auto sum = Add<float, float, float, UnaryType>::build();
-    check<D, 128, 128>(name, details, q, k, v, softmax, plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax), exact,
-                       BOUNDS<T>, 24, sum);
-    check<D, 64, 64>(name, details, q, k, v, softmax, plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax), exact,
+    const std::vector<float> plain = plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax);
+    const std::vector<float> plain64 = plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax);
+    check<D, 128, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24, sum);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24, sum);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                         Exp2ScaledProbabilityPair::build(scale2));
+    check<D, 128, 128>(name + ", pairs", details, q, k, v, pairs, plain, exact, BOUNDS<T>, 24, AddPair::build());
+    check<D, 64, 64>(name + ", pairs", details, q, k, v, pairs, plain64, exact, BOUNDS<T>, 24, AddPair::build());
+    check<D, 64, 64>(name + ", one value in the softmax and pairs in the sum", details, q, k, v, softmax, plain64, exact,
+                     BOUNDS<T>, 24, AddPair::build());
+    check<D, 64, 64>(name + ", pairs in the softmax and one value in the sum", details, q, k, v, pairs, plain64, exact,
                      BOUNDS<T>, 24, sum);
+}
+
+// A call that does not say its tiles: it has the ones of the call that says TILE_KEYS, with the same output and products
+template <int D, int TILE_KEYS, typename T>
+static void testPlainCall(const std::string& name, const unsigned seed) {
+    std::mt19937 rng(seed);
+    const FlashAttentionMmaDetails details{ 1, 130, 300, false };
+    const Operand<T> q(randomValues(1, details.seqQ, D, rng)), k(randomValues(1, details.seqK, D, rng)),
+                     v(randomValues(1, details.seqK, D, rng));
+    const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                         Exp2ScaledProbabilityPair::build(scale2));
+    const auto same = [&](const std::string& what, const auto& run, const auto& expectedRun) {
+        CpuBlock block, expectedBlock;
+        const std::vector<float> got = run(block), expected = expectedRun(expectedBlock);
+        report(name + what, got == expected && block.products == expectedBlock.products &&
+                                block.products == productsOfCall<D, TILE_KEYS, T>(details) && block.broken.empty(),
+               std::to_string(block.products) + " products, " + std::to_string(expectedBlock.products) + " with tiles of " +
+                   std::to_string(TILE_KEYS) + " keys" + (got == expected ? "" : ", and another output"));
+    };
+    same(": the tiles of a call that does not say them",
+         [&](CpuBlock& block) { return runOnCpu<D, 0, 0>(block, details, q.bits, k.bits, v.bits, pairs); },
+         [&](CpuBlock& block) { return runOnCpu<D, TILE_KEYS, TILE_KEYS>(block, details, q.bits, k.bits, v.bits, pairs); });
+    same(": the tiles of a call that says only SCORE_COLUMNS",
+         [&](CpuBlock& block) { return runOnCpu<D, 32, 0>(block, details, q.bits, k.bits, v.bits, pairs); },
+         [&](CpuBlock& block) { return runOnCpu<D, 32, TILE_KEYS>(block, details, q.bits, k.bits, v.bits, pairs); });
 }
 
 // The rules find every function that a machine leaves out
@@ -357,9 +405,16 @@ int launch() {
     testAttention<128, Bf16>("FA-TMEM bf16 causal d128 ragged s300->s200", 2, 300, 200, true, 114);
     testBand<64, Fp8>("FA-TMEM FP8 bias and window 100, dense d64 s300->s400", 300, 400, false, 100, 115);
     testBand<128, Bf16>("FA-TMEM bf16 bias and window 200, causal d128 s500", 500, 500, true, 200, 116);
+    // 90 of these rows have no key
+    testBand<64, Fp8>("FA-TMEM FP8 bias and window 60, dense d64 s300->s150", 300, 150, false, 60, 124);
+    testBand<64, Bf16>("FA-TMEM bf16 bias and window 60, causal d64 s300->s150", 300, 150, true, 60, 125);
     testSeparateSum<64, Fp8>("FA-TMEM FP8 the tiles added by an IOp, dense d64 s67->s500", 67, 500, false, 117);
     testSeparateSum<128, Fp8>("FA-TMEM FP8 the tiles added by an IOp, causal d128 s300", 300, 300, true, 118);
     testSeparateSum<128, Bf16>("FA-TMEM bf16 the tiles added by an IOp, causal d128 s200", 200, 200, true, 119);
+    testPlainCall<64, 128, Fp8>("FA-TMEM FP8 d64", 120);
+    testPlainCall<128, 128, Fp8>("FA-TMEM FP8 d128", 121);
+    testPlainCall<64, 128, Bf16>("FA-TMEM bf16 d64", 122);
+    testPlainCall<128, 64, Bf16>("FA-TMEM bf16 d128", 123);
     testPeakedRow<128>();
     testPeakedRow<64>();
     testRules<128>();

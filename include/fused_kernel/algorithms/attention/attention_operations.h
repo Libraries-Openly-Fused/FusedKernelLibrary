@@ -15,11 +15,11 @@
 #ifndef FK_ATTENTION_OPERATIONS_H
 #define FK_ATTENTION_OPERATIONS_H
 
-// The operations on the data of FlashAttentionDPP and FlashAttentionMmaDPP. The two DPPs receive every operation that
-// computes or converts a value as an IOp (Oscar's decision of 2026-12-05: a DPP does not contain code that modifies the
-// data; ReduceDPP is the model); the DPPs keep the thread organisation. These are the IOps a caller passes for the usual
-// attention, softmax(scale * Q K^T) V; any other FKL compute IOp with the same InputType and OutputType can take the
-// place of one of them (a score mod, another probability, another product, an epilogue fused after the final IOp).
+// The operations on the data of FlashAttentionDPP, FlashAttentionMmaDPP and FlashAttentionTmemDPP. The DPPs receive every
+// operation that computes or converts a value as an IOp (Oscar's decision of 2026-12-05: a DPP does not contain code that
+// modifies the data; ReduceDPP is the model); the DPPs keep the thread organisation. These are the IOps a caller passes for
+// the usual attention, softmax(scale * Q K^T) V; any other FKL compute IOp with the same InputType and OutputType can take
+// the place of one of them (a score mod, another probability, another product, an epilogue fused after the final IOp).
 //
 // The IOps of FlashAttentionMmaDPP (the forward of FlashAttention-2 on mma.sync m16n8k16 bf16 tensor cores). The scores
 // stay raw in the score tile; the row maximum is scaled once, and every probability is 2^(s * scale * log2(e) - max),
@@ -54,6 +54,15 @@
 //                                                       the probabilities too), shift = 8 (see the operation)
 //   pack P           PackE4m3x4                         four probabilities as one word of 4 e4m3 (the A operand of P V)
 //   normalizer       InvSum.then(Mul<float>::build(scale of V))
+//
+// FlashAttentionTmemDPP takes the IOps of the softmax of FlashAttentionMmaDPP, or the pair forms of the ones that work on
+// the values of a row. XPair is the pair form of X: it does for two neighbouring values at once what X does for one.
+//   init             AttentionInitPair                  NullType -> Tuple<float, float, float2, float>: the sums are pairs
+//   probability      Exp2ScaledProbabilityPair,         Tuple<float2, float> -> float2: two scores and the maximum of
+//                    Exp2ScaledEdgeProbabilityPair      their row
+//   sum              AddPair                            Tuple<float2, float2> -> float2
+//   rescale, final   MulPair                            Tuple<float2, float> -> float2: two values and their one factor
+//   normalizer       InvSumPair                         float2 -> float, for the sum of the two
 //
 // The IOps of FlashAttentionDPP (SIMT, one warp per query row, natural base): AttentionInit; MulAccumulate (acc + a * b)
 // as both products; ScaleScore; AttnMax (attnMaxF); ExpDifference (attnExpF(a - b)) as the correction and the
@@ -433,6 +442,124 @@ public:
 #else
         return std::exp2(x);
 #endif
+    }
+};
+
+// ---- The pair forms: two neighbouring values at once -----------------------------------------------------------------
+//
+// XPair gives, for each of its two values, the bits that X gives. sm_100 and sm_103 have fp32 instructions for two values
+// (FFMA2, FADD2, FMUL2), and CUDA has functions for them from compute capability 10.0 on, __ffma2_rn, __fadd2_rn and
+// __fmul2_rn. The compiler (nvcc 13.4) does not find them by itself in code with one value, or with float2. On the other
+// GPUs a pair form is two operations.
+
+#if defined(__NVCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define FK_HAS_FFMA2
+#endif
+
+// AttentionInit with the sums as pairs: the sum of a row is x + y (InvSumPair)
+struct AttentionInitPair {
+private:
+    using SelfType = AttentionInitPair;
+public:
+    FK_STATIC_STRUCT(AttentionInitPair, SelfType)
+    using Parent = UnaryOperation<NullType, Tuple<float, float, float2, float>, AttentionInitPair>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType) {
+        return make_tuple(0.f, 0.f, float2{ 0.f, 0.f }, -FLT_MAX);
+    }
+};
+
+// Exp2ScaledProbability of two scores of a row: Tuple<scores, row maximum> -> their probabilities
+struct Exp2ScaledProbabilityPair {
+private:
+    using SelfType = Exp2ScaledProbabilityPair;
+#if defined(FK_HAS_FFMA2)
+    // 2^x, ex2.approx.ftz.f32 (the device pass only)
+    FK_DEVICE_STATIC float ex2(const float x) {
+        float y;
+        asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
+#endif
+public:
+    FK_STATIC_STRUCT(Exp2ScaledProbabilityPair, SelfType)
+    using Parent = BinaryOperation<Tuple<float2, float>, float, float2, Exp2ScaledProbabilityPair>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& scale) {
+        const float2 s = get<0>(input);
+        const float rowMax = get<1>(input);
+#if defined(FK_HAS_FFMA2)
+        const float2 x = __ffma2_rn(s, float2{ scale, scale }, float2{ -rowMax, -rowMax });
+        return float2{ ex2(x.x), ex2(x.y) };
+#else
+        return float2{ Exp2ScaledProbability::exec(make_tuple(s.x, rowMax), scale),
+                       Exp2ScaledProbability::exec(make_tuple(s.y, rowMax), scale) };
+#endif
+    }
+};
+
+// Exp2ScaledEdgeProbability of two scores of a row: 0 for the ones that MaskOutsideScore set to -FLT_MAX
+struct Exp2ScaledEdgeProbabilityPair {
+private:
+    using SelfType = Exp2ScaledEdgeProbabilityPair;
+public:
+    FK_STATIC_STRUCT(Exp2ScaledEdgeProbabilityPair, SelfType)
+    using Parent = BinaryOperation<Tuple<float2, float>, float, float2, Exp2ScaledEdgeProbabilityPair>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& scale) {
+        const float2 s = get<0>(input);
+        const float2 p = Exp2ScaledProbabilityPair::exec(input, scale);
+        return float2{ s.x == -FLT_MAX ? 0.f : p.x, s.y == -FLT_MAX ? 0.f : p.y };
+    }
+};
+
+// Add<float, float, float, UnaryType> of two pairs: Tuple<a, b> -> (a.x + b.x, a.y + b.y)
+struct AddPair {
+private:
+    using SelfType = AddPair;
+public:
+    FK_STATIC_STRUCT(AddPair, SelfType)
+    using Parent = UnaryOperation<Tuple<float2, float2>, float2, AddPair>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+        const float2 a = get<0>(input), b = get<1>(input);
+#if defined(FK_HAS_FFMA2)
+        return __fadd2_rn(a, b);
+#else
+        return float2{ a.x + b.x, a.y + b.y };
+#endif
+    }
+};
+
+// Mul<float, float, float, UnaryType> of a pair and one factor: Tuple<a, factor> -> (a.x * factor, a.y * factor)
+struct MulPair {
+private:
+    using SelfType = MulPair;
+public:
+    FK_STATIC_STRUCT(MulPair, SelfType)
+    using Parent = UnaryOperation<Tuple<float2, float>, float2, MulPair>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+        const float2 a = get<0>(input);
+        const float factor = get<1>(input);
+#if defined(FK_HAS_FFMA2)
+        return __fmul2_rn(a, float2{ factor, factor });
+#else
+        return float2{ a.x * factor, a.y * factor };
+#endif
+    }
+};
+
+// InvSum of a sum in two parts: float2 -> 1 / (x + y), 0 for an empty row
+struct InvSumPair {
+private:
+    using SelfType = InvSumPair;
+public:
+    FK_STATIC_STRUCT(InvSumPair, SelfType)
+    using Parent = UnaryOperation<float2, float, InvSumPair>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+        return InvSum::exec(input.x + input.y);
     }
 };
 

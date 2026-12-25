@@ -292,7 +292,8 @@ static void checkOutputs(const std::string& name, const Outputs& outputs, const 
     }
 }
 
-// The usual attention on random values: S read once and in parts of 32 columns, and with tiles of 64 keys
+// The usual attention on random values: S read once and in parts of 32 columns, and with tiles of 64 keys; and all of it
+// again with the pair forms of the IOps
 template <int D, typename T>
 static void testAttention(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
                           const unsigned seed) {
@@ -307,8 +308,13 @@ static void testAttention(const std::string& name, const int bh, const int seqQ,
     const std::vector<float> mma = mmaAttention<D, 128>(details, in, softmax);
     checkOutputs<T>(name, outputsOf<D, 128, 128>(details, in, softmax), exact, mma);
     checkOutputs<T>(name + nameOfTiles<32, 128>(), outputsOf<D, 32, 128>(details, in, softmax), exact, mma);
-    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact,
-                    mmaAttention<D, 64>(details, in, softmax));
+    const std::vector<float> mma64 = mmaAttention<D, 64>(details, in, softmax);
+    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact, mma64);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                         Exp2ScaledProbabilityPair::build(scale2));
+    checkOutputs<T>(name + ", pairs", outputsOf<D, 128, 128>(details, in, pairs), exact, mma);
+    checkOutputs<T>(name + ", pairs" + nameOfTiles<32, 128>(), outputsOf<D, 32, 128>(details, in, pairs), exact, mma);
+    checkOutputs<T>(name + ", pairs" + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, pairs), exact, mma64);
 }
 
 // Scores that depend on the row and the key, with 64 columns of S in registers: a half of a tile of 128 keys, and all the
@@ -319,20 +325,24 @@ static void testBand(const std::string& name, const int seqQ, const int seqK, co
     std::mt19937 rng(seed);
     const Operand<T> q(randomValues(1, seqQ, D, rng)), k(randomValues(1, seqK, D, rng)), v(randomValues(1, seqK, D, rng));
     const FlashAttentionMmaDetails details{ 1, seqQ, seqK, causal };
-    const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
+    const float usual = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale, scale2 = nearPowerOfTwo(usual);
     const float bias = 0.02f;   // of a score in the natural base, for each key of distance
     const BandParams band{ bias * LOG2E / scale2, window };
     const auto softmax = softmaxOf<T>(scale2, v.scale, BandScore::build(band), BandEdgeScore::build(band),
                                       Exp2ScaledEdgeProbability::build(scale2));
     const DeviceInputs<T> in(q, k, v);
     const auto change = [&](const double s, const int row, const int key) {
-        return std::abs(row - key) >= window ? -INFINITY : s + bias * std::abs(row - key);
+        return std::abs(row - key) >= window ? -INFINITY : s * scale2 / usual + bias * std::abs(row - key);
     };
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, change);
-    checkOutputs<T>(name + nameOfTiles<64, 128>(), outputsOf<D, 64, 128>(details, in, softmax), exact,
-                    mmaAttention<D, 128>(details, in, softmax));
-    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact,
-                    mmaAttention<D, 64>(details, in, softmax));
+    const std::vector<float> mma = mmaAttention<D, 128>(details, in, softmax);
+    const std::vector<float> mma64 = mmaAttention<D, 64>(details, in, softmax);
+    checkOutputs<T>(name + nameOfTiles<64, 128>(), outputsOf<D, 64, 128>(details, in, softmax), exact, mma);
+    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact, mma64);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, BandScore::build(band), BandEdgeScore::build(band),
+                                         Exp2ScaledEdgeProbabilityPair::build(scale2));
+    checkOutputs<T>(name + ", pairs" + nameOfTiles<64, 128>(), outputsOf<D, 64, 128>(details, in, pairs), exact, mma);
+    checkOutputs<T>(name + ", pairs" + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, pairs), exact, mma64);
 }
 
 /* One key whose score is 8 above the ones of 4095 others, which have the same v = 1 (testPeakedRow of
@@ -353,13 +363,14 @@ static void testPeakedRow() {
     const DeviceInputs<T> in(q, k, v);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
     const std::vector<float> mma = mmaAttention<D, 128>(details, in, softmax);
+    const auto pairs = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                         Exp2ScaledProbabilityPair::build(scale2));
     const Bounds bounds{ 4e-3, 4e-3 }, toMma = isSm89 ? Bounds{ 1.0, 1.0 } : Bounds{ 8e-3, 8e-3 };
     const std::string name = "FA-TMEM GPU FP8 one key 8 above 4095 others, d64, ";
-    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, softmax)) {
+    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, pairs)) {
         checkOutput(name + kind, got, exact, mma, bounds, toMma);
     }
-    const auto sum = Add<float, float, float, UnaryType>::build();
-    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, softmax, sum)) {
+    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, pairs, AddPair::build())) {
         checkOutput(name + "the tiles added by an IOp, " + kind, got, exact, mma, bounds, toMma);
     }
 }
@@ -374,8 +385,8 @@ static void testOutputAndSwizzle() {
     const Operand<T> q(randomValues(2, details.seqQ, D, rng)), k(randomValues(2, details.seqK, D, rng)),
                      v(randomValues(2, details.seqK, D, rng));
     const float scale2 = LOG2E / 8.f * q.scale * k.scale;
-    const auto softmax = softmaxOf<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
-                                      Exp2ScaledProbability::build(scale2));
+    const auto softmax = softmaxOfPairs<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                           Exp2ScaledProbabilityPair::build(scale2));
     const DeviceInputs<T> in(q, k, v);
     const size_t n = elementsOfOutput(details, D);
     const DeviceBuffer<float> floats(n), mistake(n);
@@ -419,6 +430,8 @@ static void runTests() {
         testAttention<128, Bf16>("FA-TMEM GPU bf16 dense d128 ragged s70->s300", 2, 70, 300, false, 217);
         testBand<64, Fp8>("FA-TMEM GPU FP8 bias and window 100, dense d64 s300->s400", 300, 400, false, 100, 221);
         testBand<128, Bf16>("FA-TMEM GPU bf16 bias and window 200, causal d128 s500", 500, 500, true, 200, 222);
+        // 90 of these rows have no key
+        testBand<64, Fp8>("FA-TMEM GPU FP8 bias and window 60, dense d64 s300->s150", 300, 150, false, 60, 223);
         testPeakedRow<Fp8>();
         testOutputAndSwizzle<Fp8>();
     } else {

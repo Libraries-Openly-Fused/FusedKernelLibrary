@@ -44,9 +44,14 @@
  * - The stages are NoStage: the bytes of Q, K and V are copied (AttentionStaging::COPY), so the reads are
  *   PerThreadRead<ND::_3D, T> with a T of 32 / DEPTH bytes.
  * - No block sparsity and no split of the KV range: details that have one of them throw std::invalid_argument.
- * - products can have a third IOp, Tuple<float, float> -> float. Without it the tensor cores add the products of all the
- *   tiles, D = P V + D. With it every tile is D = P V, and the IOp adds it to the output: for tensor cores that keep
- *   fewer bits of D than the sum needs.
+ * - The IOps that work on the values of a row can take two neighbours at once, a float2, in the place of one value. The
+ *   DPP reads that from their InputType, and hands over one value or two. It is so for seven IOps of the softmax, all of
+ *   them for one value or all of them for pairs: INIT, PROBABILITY, PROBABILITY_EDGE, SUM, RESCALE, NORMALIZER and FINAL
+ *   (attention_operations.h has the pair forms, AttentionInitPair to InvSumPair). sm_100 and sm_103 have fp32 instructions
+ *   for pairs, and the compiler does not find them by itself.
+ * - products can have a third IOp, Tuple<float, float> -> float, or for pairs Tuple<float2, float2> -> float2. Without it
+ *   the tensor cores add the products of all the tiles, D = P V + D. With it every tile is D = P V, and the IOp adds it to
+ *   the output: for tensor cores that keep fewer bits of D than the sum needs.
  *
  * The tiles of a causal call that are completely above the diagonal are not executed: a block runs the tiles of keys up to
  * the one of its last query. Only the tiles from the key of its first query on can cross the diagonal, and only the last
@@ -56,13 +61,13 @@
  * first of them, 4 (DEPTH 32) or 2 (DEPTH 16) in a column; the output O, HEAD_DIM columns; with a third product, HEAD_DIM
  * more. Shared memory: Q, and two buffers of K and V.
  *
- * SCORE_COLUMNS: the columns of S that a thread holds in registers at a time. With all the columns of a tile (128, the
- * default) it reads S once. With fewer, 32 or 64, it reads S twice, first for the maximum of the row and then for the
- * probabilities, and writes the P of each part over columns it has read already.
+ * TILE_KEYS: the keys of a tile of K and V, 128 or 64. Without it (0) flashAttentionTmemTileKeys chooses, from the DEPTH of
+ * the products and HEAD_DIM. Tiles of 64 keys need less shared memory, so that more blocks fit on an SM (bf16 with HEAD_DIM
+ * 128: 96 KB for a block instead of 160 KB), but twice as many waits and barriers.
  *
- * TILE_KEYS: the keys of a tile of K and V, 128 (the default) or 64, with a SCORE_COLUMNS of 64 or 32. Tiles of 64 keys
- * need less shared memory, so that more blocks fit on an SM (bf16 with HEAD_DIM 128: 96 KB for a block instead of 160 KB),
- * but twice as many waits and barriers. */
+ * SCORE_COLUMNS: the columns of S that a thread holds in registers at a time. Without it (0) they are all the columns of a
+ * tile, and a thread reads S once. With fewer, 32 or 64, it reads S twice, first for the maximum of the row and then for the
+ * probabilities, and writes the P of each part over columns it has read already. */
 
 #include <fused_kernel/algorithms/attention/attention_operations.h>
 #include <fused_kernel/algorithms/attention/flash_attention_mma.h>
@@ -455,17 +460,20 @@ struct ProductCheck {
     static constexpr bool valid = operands && depth && MachineCheck<Machine>::valid;
 };
 
-// The optional third product: the sum of the products of the tiles
+// The optional third product: the sum of the products of the tiles. Values is what it takes at a time, one value or two
 template <typename Products, bool = IsTupleOf<Products, 3>::value>
 struct SumCheck {
     static constexpr bool present = false;
     static constexpr bool valid = true;
+    using Values = float;
 };
 template <typename Products>
 struct SumCheck<Products, true> {
+    using Sum = ElementOf<FlashAttentionTmemProducts::SUM, Products>;
     static constexpr bool present = true;
-    static constexpr bool valid = computeTakes<ElementOf<FlashAttentionTmemProducts::SUM, Products>, Tuple<float, float>,
-                                               float>;
+    static constexpr bool pairs = computeTakes<Sum, Tuple<float2, float2>, float2>;
+    static constexpr bool valid = pairs || computeTakes<Sum, Tuple<float, float>, float>;
+    using Values = std::conditional_t<pairs, float2, float>;
 };
 
 template <typename Products>
@@ -483,6 +491,37 @@ struct OperandCheck {
     static constexpr bool copied = attention_mma_detail::CopiedBytes<ReadIOp>::value == 32 / DEPTH;
     static constexpr bool stage = std::is_same_v<StageIOp, NoStage>;
     static constexpr bool valid = copied && stage;
+};
+
+// The softmax and the output: the ones of FlashAttentionMmaDPP, or with the pair forms of the seven IOps that work on the
+// values of a row, all of them. Values is what these IOps take at a time, one value or two
+template <int DEPTH, typename Softmax, typename OutputIOp>
+struct ComputeCheck {
+    using S = FlashAttentionMmaSoftmax;
+    template <size_t I>
+    using Sm = ElementOf<I, Softmax>;
+    using F2 = Tuple<float, float>;
+    using Packed = std::conditional_t<DEPTH == 32, Tuple<float, float, float, float>, F2>;
+    using Single = attention_mma_detail::ComputeCheck<DEPTH, Softmax, OutputIOp>;
+    static constexpr int PAIR_FORMS = (computeTakes<Sm<S::INIT>, NullType, Tuple<float, float, float2, float>> ? 1 : 0) +
+                                      (computeTakes<Sm<S::PROBABILITY>, Tuple<float2, float>, float2> ? 1 : 0) +
+                                      (computeTakes<Sm<S::PROBABILITY_EDGE>, Tuple<float2, float>, float2> ? 1 : 0) +
+                                      (computeTakes<Sm<S::SUM>, Tuple<float2, float2>, float2> ? 1 : 0) +
+                                      (computeTakes<Sm<S::RESCALE>, Tuple<float2, float>, float2> ? 1 : 0) +
+                                      (computeTakes<Sm<S::NORMALIZER>, float2, float> ? 1 : 0) +
+                                      (computeTakes<Sm<S::FINAL>, Tuple<float2, float>, float2> ? 1 : 0);
+    static constexpr bool pairs = PAIR_FORMS == 7;
+    static constexpr bool oneKind = pairs || PAIR_FORMS == 0;
+    static constexpr bool init = pairs || Single::init;
+    static constexpr bool scores = Single::scores;
+    static constexpr bool stepsWithPairs = computeTakes<Sm<S::MAX>, F2, float> && computeTakes<Sm<S::ROW_MAX>, F2, float> &&
+                                           computeTakes<Sm<S::CORRECTION>, F2, float> &&
+                                           computeTakes<Sm<S::RESCALE_NEEDED>, F2, bool> &&
+                                           computeTakes<Sm<S::PACK>, Packed, uint32_t>;
+    static constexpr bool steps = pairs ? stepsWithPairs : Single::steps;
+    static constexpr bool output = Single::output;
+    static constexpr bool valid = oneKind && init && scores && steps && output;
+    using Values = std::conditional_t<pairs, float2, float>;
 };
 
 template <typename Stages, typename Products, typename Softmax>
@@ -503,8 +542,7 @@ struct IOpsCheck<QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp, true> {
     using Q = OperandCheck<DEPTH, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>>;
     using K = OperandCheck<DEPTH, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>>;
     using V = OperandCheck<DEPTH, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>>;
-    // the softmax and the output are the ones of FlashAttentionMmaDPP
-    using Compute = attention_mma_detail::ComputeCheck<DEPTH, Softmax, OutputIOp>;
+    using Compute = ComputeCheck<DEPTH, Softmax, OutputIOp>;
     static constexpr bool valid = Both::valid && Q::valid && K::valid && V::valid && Compute::valid;
 };
 
@@ -566,7 +604,7 @@ struct ProductsReport {
                                "the same machine");
     static_assert(!Check::same || SumCheck<Products>::valid,
                   "FlashAttentionTmemDPP: the third product, the sum of the products of the tiles, must take Tuple<float, "
-                  "float> and give float");
+                  "float> and give float, or take Tuple<float2, float2> and give float2");
     static constexpr bool reported = true;
 };
 
@@ -582,17 +620,22 @@ struct OperandReport {
 
 template <int DEPTH, typename Softmax, typename OutputIOp>
 struct ComputeReport {
-    using Check = attention_mma_detail::ComputeCheck<DEPTH, Softmax, OutputIOp>;
-    static_assert(Check::init,
+    using Check = ComputeCheck<DEPTH, Softmax, OutputIOp>;
+    static_assert(Check::oneKind,
+                  "FlashAttentionTmemDPP: the INIT, PROBABILITY, PROBABILITY_EDGE, SUM, RESCALE, NORMALIZER and FINAL IOps "
+                  "must all be for one value or all for pairs (the pair forms of attention_operations.h, AttentionInitPair "
+                  "to InvSumPair)");
+    static_assert(!Check::oneKind || Check::init,
                   "FlashAttentionTmemDPP: the INIT IOp must take NullType and give Tuple<float, float, float, float>");
-    static_assert(Check::scores,
+    static_assert(!Check::oneKind || Check::scores,
                   "FlashAttentionTmemDPP: the SCORE IOp must take Tuple<float, int, int> and SCORE_EDGE Tuple<float, int, "
                   "int, bool>, and both give float");
-    static_assert(Check::steps,
+    static_assert(!Check::oneKind || Check::steps,
                   "FlashAttentionTmemDPP: a softmax step IOp must take Tuple<float, float> and give float (bool for "
                   "RESCALE_NEEDED; uint32_t for PACK, which takes four floats with products of DEPTH 32; NORMALIZER "
-                  "takes float)");
-    static_assert(Check::output, "FlashAttentionTmemDPP needs a Write IOp of float2 (a pair of outputs) for the output");
+                  "takes float), if it is not a pair form");
+    static_assert(!Check::oneKind || Check::output,
+                  "FlashAttentionTmemDPP needs a Write IOp of float2 (a pair of outputs) for the output");
     static constexpr bool reported = true;
 };
 
@@ -639,10 +682,17 @@ inline constexpr bool reportIOps =
 
 // ---- The DPP -----------------------------------------------------------------------------------------------------------
 
+/* The keys of a tile of K and V in a call that does not say it (TILE_KEYS), from the DEPTH of its products (32: elements of
+ * 1 byte, 16: of 2 bytes) and its HEAD_DIM. Tiles of 128 keys need half as many waits and barriers. But with 2-byte elements
+ * and a HEAD_DIM of 128 they fill 160 KB of shared memory, so that only one block fits on an SM: there a tile has 64 keys. */
+FK_HOST_DEVICE_CNST int flashAttentionTmemTileKeys(const int depth, const int headDim) {
+    return depth == 16 && headDim == 128 ? 64 : 128;
+}
+
 // Without the IOp types (void) this is the short type: its executor takes them from the arguments
 template <ParArch PA, int HEAD_DIM, typename QIOp = void, typename KIOp = void, typename VIOp = void,
           typename Stages = void, typename Products = void, typename Softmax = void, typename OutputIOp = void,
-          int SCORE_COLUMNS = 128, int TILE_KEYS = 128>
+          int SCORE_COLUMNS = 0, int TILE_KEYS = 0>
 struct FlashAttentionTmemDPP;
 
 template <int HEAD_DIM, typename QIOp, typename KIOp, typename VIOp, typename Stages, typename Products,
@@ -658,13 +708,20 @@ public:
     FK_STATIC_STRUCT(FlashAttentionTmemDPP, SelfType)
     static constexpr ParArch PAR_ARCH = ParArch::GPU_NVIDIA;
     static_assert(HEAD_DIM == 64 || HEAD_DIM == 128, "FlashAttentionTmemDPP: HEAD_DIM is 64 or 128");
-    static_assert(SCORE_COLUMNS == 32 || SCORE_COLUMNS == 64 || SCORE_COLUMNS == 128,
+    static_assert(SCORE_COLUMNS == 0 || SCORE_COLUMNS == 32 || SCORE_COLUMNS == 64 || SCORE_COLUMNS == 128,
                   "FlashAttentionTmemDPP: SCORE_COLUMNS is 32, 64 or 128");
-    static_assert(TILE_KEYS == 64 || TILE_KEYS == 128, "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128");
-    static_assert(SCORE_COLUMNS <= TILE_KEYS, "FlashAttentionTmemDPP: SCORE_COLUMNS is at most TILE_KEYS");
+    static_assert(TILE_KEYS == 0 || TILE_KEYS == 64 || TILE_KEYS == 128, "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128");
 
-    static constexpr int THREADS = 128, TILE_Q = 128, TILE_KV = TILE_KEYS;
     static constexpr int DEPTH = attention_tmem_detail::ProductsCheck<Products>::DEPTH;
+    static constexpr int THREADS = 128, TILE_Q = 128;
+    static constexpr int TILE_KV = TILE_KEYS != 0 ? TILE_KEYS : flashAttentionTmemTileKeys(DEPTH, HEAD_DIM);
+    // The columns of S in registers at a time
+    static constexpr int SCORE_PART = SCORE_COLUMNS != 0 ? SCORE_COLUMNS : TILE_KV;
+    static_assert(SCORE_PART <= TILE_KV, "FlashAttentionTmemDPP: SCORE_COLUMNS is at most TILE_KEYS");
+    // What the IOps that work on the values of a row take at a time, one value (float) or two neighbours (float2): the ones
+    // of the softmax, and the sum of the products of the tiles
+    using Values = typename attention_tmem_detail::ComputeCheck<DEPTH, Softmax, OutputIOp>::Values;
+    using SumValues = typename attention_tmem_detail::SumCheck<Products>::Values;
     // The products of the tiles are added by the third IOp, not by the tensor cores
     static constexpr bool SEPARATE_SUM = attention_tmem_detail::SumCheck<Products>::present;
 
@@ -751,6 +808,27 @@ private:
         }
     }
 
+    // ---- What an IOp takes and gives at a time: the value i, or the values i and i + 1
+    template <typename V>
+    static constexpr int NUMBER_OF = static_cast<int>(sizeof(V) / sizeof(float));
+    template <typename V, int N>
+    FK_HOST_DEVICE_STATIC V valuesAt(const float (&x)[N], const int i) {
+        if constexpr (std::is_same_v<V, float2>) {
+            return make_float2(x[i], x[i + 1]);
+        } else {
+            return x[i];
+        }
+    }
+    template <int N>
+    FK_HOST_DEVICE_STATIC void setValues(float (&x)[N], const int i, const float value) {
+        x[i] = value;
+    }
+    template <int N>
+    FK_HOST_DEVICE_STATIC void setValues(float (&x)[N], const int i, const float2 values) {
+        x[i] = values.x;
+        x[i + 1] = values.y;
+    }
+
     // ---- The softmax of one tile, for the row of this thread
     template <bool EDGE>
     FK_HOST_DEVICE_STATIC float score(const float product, const int row, const int key, const int endKey,
@@ -762,7 +840,7 @@ private:
         }
     }
     template <bool EDGE>
-    FK_HOST_DEVICE_STATIC float probability(const float s, const float rowMax, const Softmax& softmax) {
+    FK_HOST_DEVICE_STATIC Values probability(const Values s, const float rowMax, const Softmax& softmax) {
         if constexpr (EDGE) {
             return make_tuple(s, rowMax) | get<SM::PROBABILITY_EDGE>(softmax);
         } else {
@@ -779,46 +857,50 @@ private:
 
     /* Reads S, updates the maximum and the sum of the row, and stores P. lanes: the tensor memory of the block at the first
      * lane of the warp. endKey: the keys from it on are outside the shape for this row (read only if EDGE).
-     * With SCORE_COLUMNS < 128 the P of a part goes over columns that the second pass has read: the words of the part from
+     * With SCORE_PART < TILE_KV the P of a part goes over columns that the second pass has read: the words of the part from
      * column c on start at c / PACKED. */
     #pragma nv_exec_check_disable
     template <bool EDGE, typename Machine>
     FK_HOST_DEVICE_STATIC void softmaxTile(Machine& machine, const uint32_t lanes, const int row, const int firstKey,
-                                           const int endKey, const Softmax& softmax, float& rowMax, float& rowSum) {
+                                           const int endKey, const Softmax& softmax, float& rowMax, Values& rowSum) {
         const auto start = NullType{} | get<SM::INIT>(softmax);
-        float s[SCORE_COLUMNS];
+        float s[SCORE_PART];
         float tileMax = get<3>(start);
         #pragma unroll
-        for (int c = 0; c < TILE_KV; c += SCORE_COLUMNS) {
+        for (int c = 0; c < TILE_KV; c += SCORE_PART) {
             machine.load(s, lanes + SCORES + c);
             machine.waitLoads();
             #pragma unroll
-            for (int j = 0; j < SCORE_COLUMNS; ++j) {
+            for (int j = 0; j < SCORE_PART; ++j) {
                 s[j] = score<EDGE>(s[j], row, firstKey + c + j, endKey, softmax);
                 tileMax = make_tuple(tileMax, s[j]) | get<SM::MAX>(softmax);
             }
         }
         const float newMax = make_tuple(tileMax, rowMax) | get<SM::ROW_MAX>(softmax);
         const float correction = make_tuple(rowMax, newMax) | get<SM::CORRECTION>(softmax);
-        float tileSum = get<2>(start);
+        Values tileSum = get<2>(start);
         #pragma unroll
-        for (int c = 0; c < TILE_KV; c += SCORE_COLUMNS) {
-            if constexpr (SCORE_COLUMNS < TILE_KV) {
+        for (int c = 0; c < TILE_KV; c += SCORE_PART) {
+            if constexpr (SCORE_PART < TILE_KV) {
                 machine.load(s, lanes + SCORES + c);
                 machine.waitLoads();
             }
-            uint32_t words[SCORE_COLUMNS / PACKED];
+            uint32_t words[SCORE_PART / PACKED];
             #pragma unroll
-            for (int w = 0; w < SCORE_COLUMNS / PACKED; ++w) {
+            for (int w = 0; w < SCORE_PART / PACKED; ++w) {
                 float p[PACKED];
                 #pragma unroll
-                for (int e = 0; e < PACKED; ++e) {
+                for (int e = 0; e < PACKED; e += NUMBER_OF<Values>) {
                     const int j = w * PACKED + e;
-                    if constexpr (SCORE_COLUMNS < TILE_KV) {
+                    if constexpr (SCORE_PART < TILE_KV) {
                         s[j] = score<EDGE>(s[j], row, firstKey + c + j, endKey, softmax);
+                        if constexpr (NUMBER_OF<Values> == 2) {
+                            s[j + 1] = score<EDGE>(s[j + 1], row, firstKey + c + j + 1, endKey, softmax);
+                        }
                     }
-                    p[e] = probability<EDGE>(s[j], newMax, softmax);
-                    tileSum = make_tuple(tileSum, p[e]) | get<SM::SUM>(softmax);
+                    const Values values = probability<EDGE>(valuesAt<Values>(s, j), newMax, softmax);
+                    tileSum = make_tuple(tileSum, values) | get<SM::SUM>(softmax);
+                    setValues(p, e, values);
                 }
                 words[w] = pack(p, softmax);
             }
@@ -843,7 +925,10 @@ private:
                 machine.load(before, lanes + OUTPUT + column);
                 machine.waitLoads();
                 #pragma unroll
-                for (int e = 0; e < OUTPUT_COLUMNS; ++e) o[e] = make_tuple(before[e], o[e]) | get<PR::SUM>(products);
+                for (int e = 0; e < OUTPUT_COLUMNS; e += NUMBER_OF<SumValues>) {
+                    setValues(o, e, make_tuple(valuesAt<SumValues>(before, e), valuesAt<SumValues>(o, e)) |
+                                        get<PR::SUM>(products));
+                }
             } else {
                 machine.waitLoads();
             }
@@ -867,14 +952,16 @@ private:
             float o[OUTPUT_COLUMNS];
             loadOutput(machine, o, lanes, c, tiles, products);
             #pragma unroll
-            for (int e = 0; e < OUTPUT_COLUMNS; ++e) o[e] = make_tuple(o[e], correction) | get<SM::RESCALE>(softmax);
+            for (int e = 0; e < OUTPUT_COLUMNS; e += NUMBER_OF<Values>) {
+                setValues(o, e, make_tuple(valuesAt<Values>(o, e), correction) | get<SM::RESCALE>(softmax));
+            }
             machine.store(lanes + OUTPUT + c, o);
         }
     }
     #pragma nv_exec_check_disable
     template <typename Machine>
     FK_HOST_DEVICE_STATIC void writeOutput(Machine& machine, const uint32_t lanes, const int tiles, const Point first,
-                                           const bool inside, const float rowSum, const Products& products,
+                                           const bool inside, const Values rowSum, const Products& products,
                                            const Softmax& softmax, const OutputIOp& output) {
         const float factor = rowSum | get<SM::NORMALIZER>(softmax);
         #pragma unroll
@@ -883,11 +970,12 @@ private:
             loadOutput(machine, o, lanes, c, tiles, products);
             if (inside) {
                 #pragma unroll
+                for (int e = 0; e < OUTPUT_COLUMNS; e += NUMBER_OF<Values>) {
+                    setValues(o, e, make_tuple(valuesAt<Values>(o, e), factor) | get<SM::FINAL>(softmax));
+                }
+                #pragma unroll
                 for (int e = 0; e < OUTPUT_COLUMNS; e += 2) {
-                    OutputIOp::Operation::exec(Point{ (c + e) / 2, first.y, first.z },
-                                               make_float2(make_tuple(o[e], factor) | get<SM::FINAL>(softmax),
-                                                           make_tuple(o[e + 1], factor) | get<SM::FINAL>(softmax)),
-                                               output);
+                    OutputIOp::Operation::exec(Point{ (c + e) / 2, first.y, first.z }, valuesAt<float2>(o, e), output);
                 }
             }
         }
@@ -941,7 +1029,7 @@ public:
         }
 
         const auto start = NullType{} | get<SM::INIT>(softmax);
-        float rowSum = get<2>(start);
+        Values rowSum = get<2>(start);
         float rowMax = get<3>(start);
         for (int i = 0; i < tiles; ++i) {
             machine.waitProducts(phases, i);
@@ -1019,10 +1107,13 @@ public:
                 OutputIOp::Operation::num_elems_y(origin, output) >= static_cast<uint>(details.seqQ) &&
                 OutputIOp::Operation::num_elems_z(origin, output) >= static_cast<uint>(details.batchHeads),
                 NAME, "the output has fewer than (HEAD_DIM / 2, seqQ, batchHeads) pairs, rows and planes");
-            const dim3 grid((details.seqQ + DPP::TILE_Q - 1) / DPP::TILE_Q, details.batchHeads, 1);
-            const dim3 block(DPP::THREADS, 1, 1);
-            attention_mma_detail::setDynamicSharedMemory<DPP>(typename DPP::KernelArguments{});
-            launchDPP_Kernel<DPP><<<grid, block, DPP::SMEM_BYTES, stream.getCUDAStream()>>>(
+            // The kernel of a call without the last two numbers is the one of the call that says them
+            using Kernel = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax,
+                                                 OutputIOp, DPP::SCORE_PART, DPP::TILE_KV>;
+            const dim3 grid((details.seqQ + Kernel::TILE_Q - 1) / Kernel::TILE_Q, details.batchHeads, 1);
+            const dim3 block(Kernel::THREADS, 1, 1);
+            attention_mma_detail::setDynamicSharedMemory<Kernel>(typename Kernel::KernelArguments{});
+            launchDPP_Kernel<Kernel><<<grid, block, Kernel::SMEM_BYTES, stream.getCUDAStream()>>>(
                 details, q, k, v, stages, products, softmax, output);
             gpuErrchk(cudaGetLastError());
         } else {
