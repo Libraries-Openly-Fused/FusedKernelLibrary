@@ -47,6 +47,13 @@ static void report(const std::string& name, const bool ok, const std::string& wh
     failures += ok ? 0 : 1;
 }
 
+// The end of the name of a check of FlashAttentionTmemDPP: what is not the default
+template <int SCORE_COLUMNS, int TILE_KEYS>
+static std::string nameOfTiles() {
+    return (TILE_KEYS == 128 ? "" : ", tiles of " + std::to_string(TILE_KEYS) + " keys") +
+           (SCORE_COLUMNS == TILE_KEYS ? "" : ", S in parts of " + std::to_string(SCORE_COLUMNS));
+}
+
 // ---- The matrices in shared memory -------------------------------------------------------------------------------------
 
 // How a product reads a matrix in shared memory: as the PTX ISA says, or with one of the mistakes that the tests look for

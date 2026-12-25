@@ -33,9 +33,11 @@ set(TMEM_CHECK_MESSAGE_20 "FlashAttentionTmemDPP: the SCORE IOp must take Tuple"
 set(TMEM_CHECK_MESSAGE_21 "FlashAttentionTmemDPP: a softmax step IOp must take Tuple")
 set(TMEM_CHECK_MESSAGE_22 "FlashAttentionTmemDPP needs a Write IOp of float2")
 set(TMEM_CHECK_MESSAGE_23 "MmaTmemE4m3 and MmaTmemBf16 need tcgen05")
+set(TMEM_CHECK_MESSAGE_24 "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128")
+set(TMEM_CHECK_MESSAGE_25 "FlashAttentionTmemDPP: SCORE_COLUMNS is at most TILE_KEYS")
 
 if (CMAKE_CUDA_COMPILER AND ENABLE_CUDA)
-    foreach(EXECUTION RANGE 1 23)
+    foreach(EXECUTION RANGE 1 25)
         set(TARGET_NAME_EXT "utest_flash_attention_tmem_check_wrong${EXECUTION}_cu")
         set(TEST_GENERATED_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME_EXT}/launcher.cu")
         set(TEST_SOURCE "${TMEM_CHECK_SOURCE}")

@@ -34,8 +34,10 @@
 //   21. products of DEPTH 32 with a pack of two probabilities
 //   22. an output that writes float, not float2
 //   23. the products of tcgen05 compiled for sm_89, which does not have it
+//   24. TILE_KEYS 32
+//   25. tiles of 64 keys with 128 columns of S in registers
 // Without a macro this file is the test of the correct types and of the arguments that must throw. With
-// FKL_ATTENTION_TMEM_CHECK_WRONG=1 to 23 it holds only the WRONG execution, which must not compile (CMakeLists.txt of this
+// FKL_ATTENTION_TMEM_CHECK_WRONG=1 to 25 it holds only the WRONG execution, which must not compile (CMakeLists.txt of this
 // folder).
 #define __ONLY_CU__ // This file is only generated and compiled with nvcc, not with the host compiler
 #include <tests/main.h>
@@ -302,6 +304,12 @@ int launch() {
 #elif FKL_ATTENTION_TMEM_CHECK_WRONG == 23
     run<Short>(details, raw, raw, raw, stages, fk::make_tuple(fk::MmaTmemE4m3::build(), fk::MmaTmemE4m3::build()), softmax,
                output);
+#elif FKL_ATTENTION_TMEM_CHECK_WRONG == 24
+    run<fk::FlashAttentionTmemDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, void, void, void, void, void, void, void, 32, 32>>(
+        details, raw, raw, raw, stages, products, softmax, output);
+#elif FKL_ATTENTION_TMEM_CHECK_WRONG == 25
+    run<fk::FlashAttentionTmemDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, void, void, void, void, void, void, void, 128, 64>>(
+        details, raw, raw, raw, stages, products, softmax, output);
 #endif
     return 0;
 }

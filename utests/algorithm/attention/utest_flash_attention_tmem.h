@@ -40,13 +40,14 @@
  *   4. The number of products: a causal call must not execute the tiles above the diagonal, and that can not be seen in the
  *      output.
  *   5. The bits of the descriptors and of the instruction words of the real products.
- *   6. The rules themselves: a machine that leaves one of its functions out must be found. */
+ *   6. The rules themselves: a machine that leaves one of its functions out must be found.
+ * All of it with tiles of 128 keys and with tiles of 64. */
 
 // ---- The reference with the same operations ---------------------------------------------------------------------------
 
-// The attention of every row as plain loops, with the IOps of the DPP: the same tiles of 128 keys, the same maximum for the
+// The attention of every row as plain loops, with the IOps of the DPP: the same tiles of keys, the same maximum for the
 // probabilities of a tile, the same order of the sums. The score of a key outside the shape is the one of zeros
-template <int D, typename T, typename Softmax>
+template <int D, int TILE_KEYS, typename T, typename Softmax>
 static std::vector<float> plainAttention(const FlashAttentionMmaDetails& details, const std::vector<T>& q,
                                          const std::vector<T>& k, const std::vector<T>& v, const Softmax& softmax) {
     using SM = FlashAttentionMmaSoftmax;
@@ -60,9 +61,9 @@ static std::vector<float> plainAttention(const FlashAttentionMmaDetails& details
             const size_t firstOfRow = (static_cast<size_t>(h) * details.seqQ + row) * D;
             const int end = details.causal ? std::min(details.seqK, row + 1) : details.seqK;
             float rowSum = get<2>(start), rowMax = get<3>(start), o[D] = {};
-            for (int first = 0; first < end; first += 128) {
-                float s[128], tileMax = get<3>(start), tileSum = get<2>(start);
-                for (int j = 0; j < 128; ++j) {
+            for (int first = 0; first < end; first += TILE_KEYS) {
+                float s[TILE_KEYS], tileMax = get<3>(start), tileSum = get<2>(start);
+                for (int j = 0; j < TILE_KEYS; ++j) {
                     float sum = 0.f;
                     for (int e = 0; e < D && first + j < details.seqK; ++e) {
                         sum += valueOf(q[firstOfRow + e]) * valueOf(kh[static_cast<size_t>(first + j) * D + e]);
@@ -73,7 +74,7 @@ static std::vector<float> plainAttention(const FlashAttentionMmaDetails& details
                 const float newMax = make_tuple(tileMax, rowMax) | get<SM::ROW_MAX>(softmax);
                 const float correction = make_tuple(rowMax, newMax) | get<SM::CORRECTION>(softmax);
                 for (int e = 0; e < D && first > 0; ++e) o[e] = make_tuple(o[e], correction) | get<SM::RESCALE>(softmax);
-                for (int j = 0; j < 128; j += PACKED) {
+                for (int j = 0; j < TILE_KEYS; j += PACKED) {
                     float p[PACKED];
                     for (int n = 0; n < PACKED; ++n) {
                         p[n] = make_tuple(s[j + n], newMax) | get<SM::PROBABILITY_EDGE>(softmax);
@@ -102,7 +103,7 @@ static std::vector<float> plainAttention(const FlashAttentionMmaDetails& details
 // ---- The call ----------------------------------------------------------------------------------------------------------
 
 // The call of the DPP, block after block, on the threads of the CPU. sum: nothing, or the third product
-template <int D, int SCORE_COLUMNS, typename T, typename Softmax, typename... Sum>
+template <int D, int SCORE_COLUMNS, int TILE_KEYS, typename T, typename Softmax, typename... Sum>
 static std::vector<float> runOnCpu(CpuBlock& block, const FlashAttentionMmaDetails& details, const std::vector<T>& q,
                                    const std::vector<T>& k, const std::vector<T>& v, const Softmax& softmax,
                                    const Sum&... sum) {
@@ -119,7 +120,7 @@ static std::vector<float> runOnCpu(CpuBlock& block, const FlashAttentionMmaDetai
     using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, std::decay_t<decltype(qRead)>, std::decay_t<decltype(kRead)>,
                                       std::decay_t<decltype(vRead)>, std::decay_t<decltype(stages)>,
                                       std::decay_t<decltype(products)>, Softmax, std::decay_t<decltype(output)>,
-                                      SCORE_COLUMNS>;
+                                      SCORE_COLUMNS, TILE_KEYS>;
     static_assert(attention_tmem_detail::iopsAreValid<decltype(qRead), decltype(kRead), decltype(vRead), decltype(stages),
                                                       decltype(products), Softmax, decltype(output)>,
                   "The executor of the DPP takes these IOps");
@@ -147,22 +148,23 @@ static std::vector<float> runOnCpu(CpuBlock& block, const FlashAttentionMmaDetai
 }
 
 // The products of a call: a tile of keys has work for a block if one of the keys counts for one of its queries
-template <int D, typename T>
+template <int D, int TILE_KEYS, typename T>
 static long productsOfCall(const FlashAttentionMmaDetails& details) {
     constexpr int DEPTH = 32 / sizeof(T);
     long tiles = 0;
     for (int firstRow = 0; firstRow < details.seqQ; firstRow += 128) {
-        for (int firstKey = 0; firstKey < details.seqK; firstKey += 128) {
+        for (int firstKey = 0; firstKey < details.seqK; firstKey += TILE_KEYS) {
             const int lastRow = std::min(firstRow + 128, details.seqQ) - 1;
             tiles += !details.causal || firstKey <= lastRow ? 1 : 0;
         }
     }
-    return tiles * details.batchHeads * (D / DEPTH + 128 / DEPTH);
+    return tiles * details.batchHeads * (D / DEPTH + TILE_KEYS / DEPTH);
 }
 
-// One call with SCORE_COLUMNS, early and late, and everything that is checked about it. sumBits: the bits that the tensor
-// cores keep of D (with fewer than 24 the plain loops, in fp32, are not a reference)
-template <int D, int SCORE_COLUMNS, typename T, typename Softmax, typename... Sum>
+// One call with SCORE_COLUMNS and TILE_KEYS, early and late, and everything that is checked about it. plain is the output of
+// plainAttention with these TILE_KEYS. sumBits: the bits that the tensor cores keep of D (with fewer than 24 the plain loops,
+// in fp32, are not a reference)
+template <int D, int SCORE_COLUMNS, int TILE_KEYS, typename T, typename Softmax, typename... Sum>
 static void check(const std::string& name, const FlashAttentionMmaDetails& details, const Operand<T>& q, const Operand<T>& k,
                   const Operand<T>& v, const Softmax& softmax, const std::vector<float>& plain, const std::vector<double>& exact,
                   const Bounds bounds, const int sumBits, const Sum&... sum) {
@@ -170,21 +172,21 @@ static void check(const std::string& name, const FlashAttentionMmaDetails& detai
         CpuBlock block;
         block.late = late;
         block.sumBits = sumBits;
-        const std::vector<float> got = runOnCpu<D, SCORE_COLUMNS>(block, details, q.bits, k.bits, v.bits, softmax, sum...);
+        const std::vector<float> got = runOnCpu<D, SCORE_COLUMNS, TILE_KEYS>(block, details, q.bits, k.bits, v.bits, softmax, sum...);
         const double difference = sumBits < 24 ? 0.0 : differences(got, plain).largest;
         const Bounds error = differences(got, exact);
-        const long expected = productsOfCall<D, T>(details);
+        const long expected = productsOfCall<D, TILE_KEYS, T>(details);
         std::string what = "largest error " + std::to_string(error.largest) + ", mean " + std::to_string(error.mean) + ", difference to " +
                            "the plain loops " + std::to_string(difference * 1e6) + "e-6, " + std::to_string(block.products) + " products";
         if (block.products != expected) what += " instead of " + std::to_string(expected);
         for (const std::string& rule : block.broken) what += "\n     broken rule: " + rule;
-        report(name + (SCORE_COLUMNS == 128 ? "" : ", S in parts of " + std::to_string(SCORE_COLUMNS)) + (late ? ", late" : ", early"),
+        report(name + nameOfTiles<SCORE_COLUMNS, TILE_KEYS>() + (late ? ", late" : ", early"),
                error.largest <= bounds.largest && error.mean <= bounds.mean && difference <= 1e-5 && block.products == expected &&
                    block.broken.empty(), what);
     }
 }
 
-// The usual attention on random values: S read once and in parts of 32 columns
+// The usual attention on random values: S read once and in parts of 32 columns, with both sizes of the tiles
 template <int D, typename T>
 static void testAttention(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
                           const unsigned seed) {
@@ -194,13 +196,17 @@ static void testAttention(const std::string& name, const int bh, const int seqQ,
     const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
     const auto softmax = softmaxOf<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
                                       Exp2ScaledProbability::build(scale2));
-    const std::vector<float> plain = plainAttention<D>(details, q.bits, k.bits, v.bits, softmax);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
-    check<D, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
-    check<D, 32>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    const std::vector<float> plain = plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax);
+    check<D, 128, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    check<D, 32, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    const std::vector<float> plain64 = plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
+    check<D, 32, 64>(name, details, q, k, v, softmax, plain64, exact, BOUNDS<T>, 24);
 }
 
-// Scores that depend on the row and the key, with S in parts of 64 columns
+// Scores that depend on the row and the key, with 64 columns of S in registers: a half of a tile of 128 keys, and all the
+// ones of a tile of 64
 template <int D, typename T>
 static void testBand(const std::string& name, const int seqQ, const int seqK, const bool causal, const int window,
                      const unsigned seed) {
@@ -212,16 +218,19 @@ static void testBand(const std::string& name, const int seqQ, const int seqK, co
     const BandParams band{ bias * LOG2E / scale2, window };
     const auto softmax = softmaxOf<T>(scale2, v.scale, BandScore::build(band), BandEdgeScore::build(band),
                                       Exp2ScaledEdgeProbability::build(scale2));
-    const std::vector<float> plain = plainAttention<D>(details, q.bits, k.bits, v.bits, softmax);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, [&](const double s, const int row, const int key) {
         return std::abs(row - key) >= window ? -INFINITY : s + bias * std::abs(row - key);
     });
-    check<D, 64>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24);
+    check<D, 64, 128>(name, details, q, k, v, softmax, plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax), exact,
+                      BOUNDS<T>, 24);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax), exact,
+                     BOUNDS<T>, 24);
 }
 
 /* One key whose score is 8 above the ones of all the others, which have the same v = 1: every output is the weight of the
  * others, 0.5787 of 4095. All the products of the sum are equal, 38.5 in e4m3, and the sum needs 19 bits. With tensor cores
  * that keep 14 bits it is wrong; with the third product, which adds the tiles in fp32, it is right again. */
+template <int TILE_KEYS>
 static void testPeakedRow() {
     using T = __nv_fp8_e4m3;
     constexpr int D = 64, S = 4096;
@@ -233,17 +242,19 @@ static void testPeakedRow() {
     const float scale2 = LOG2E / 8.f * q.scale * k.scale;
     const auto softmax = softmaxOf<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
                                       Exp2ScaledProbability::build(scale2));
-    const std::vector<float> plain = plainAttention<D>(details, q.bits, k.bits, v.bits, softmax);
+    const std::vector<float> plain = plainAttention<D, TILE_KEYS>(details, q.bits, k.bits, v.bits, softmax);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
     const Bounds bounds{ 4e-3, 4e-3 };
     const auto sum = Add<float, float, float, UnaryType>::build();
-    check<D, 128>("FA-TMEM FP8 one key 8 above 4095 others, d64", details, q, k, v, softmax, plain, exact, bounds, 24);
-    check<D, 128>("FA-TMEM FP8 one key 8 above 4095 others, d64, 14 bits of D, the tiles added by an IOp", details, q, k, v,
-                  softmax, plain, exact, bounds, 14, sum);
+    const std::string name = "FA-TMEM FP8 one key 8 above 4095 others, d64";
+    check<D, TILE_KEYS, TILE_KEYS>(name, details, q, k, v, softmax, plain, exact, bounds, 24);
+    check<D, TILE_KEYS, TILE_KEYS>(name + ", 14 bits of D, the tiles added by an IOp", details, q, k, v, softmax, plain, exact,
+                                   bounds, 14, sum);
     CpuBlock block;
     block.sumBits = 14;
-    const double error = differences(runOnCpu<D, 128>(block, details, q.bits, k.bits, v.bits, softmax), plain).largest;
-    report("FA-TMEM FP8 one key 8 above 4095 others, d64, 14 bits of D, the tiles added by the tensor cores", error > 0.02,
+    const std::vector<float> got = runOnCpu<D, TILE_KEYS, TILE_KEYS>(block, details, q.bits, k.bits, v.bits, softmax);
+    const double error = differences(got, plain).largest;
+    report(name + ", 14 bits of D, the tiles added by the tensor cores" + nameOfTiles<TILE_KEYS, TILE_KEYS>(), error > 0.02,
            "the error is " + std::to_string(error) + ", it has to be seen");
 }
 
@@ -256,12 +267,16 @@ static void testSeparateSum(const std::string& name, const int seqQ, const int s
     const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
     const auto softmax = softmaxOf<T>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
                                       Exp2ScaledProbability::build(scale2));
-    const std::vector<float> plain = plainAttention<D>(details, q.bits, k.bits, v.bits, softmax);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
-    check<D, 128>(name, details, q, k, v, softmax, plain, exact, BOUNDS<T>, 24, Add<float, float, float, UnaryType>::build());
+    const auto sum = Add<float, float, float, UnaryType>::build();
+    check<D, 128, 128>(name, details, q, k, v, softmax, plainAttention<D, 128>(details, q.bits, k.bits, v.bits, softmax), exact,
+                       BOUNDS<T>, 24, sum);
+    check<D, 64, 64>(name, details, q, k, v, softmax, plainAttention<D, 64>(details, q.bits, k.bits, v.bits, softmax), exact,
+                     BOUNDS<T>, 24, sum);
 }
 
 // The rules find every function that a machine leaves out
+template <int TILE_KEYS>
 static void testRules() {
     using T = __nv_fp8_e4m3;
     constexpr int D = 64;
@@ -283,8 +298,9 @@ static void testRules() {
             CpuBlock block;
             block.late = late;
             block.leftOut = leftOut;
-            runOnCpu<D, 128>(block, details, q.bits, k.bits, v.bits, softmax);
-            report(std::string("FA-TMEM a machine whose ") + function + " does nothing is found" + (late ? ", late" : ", early"),
+            runOnCpu<D, TILE_KEYS, TILE_KEYS>(block, details, q.bits, k.bits, v.bits, softmax);
+            report(std::string("FA-TMEM a machine whose ") + function + " does nothing is found" +
+                       nameOfTiles<TILE_KEYS, TILE_KEYS>() + (late ? ", late" : ", early"),
                    !block.broken.empty(), block.broken.empty() ? "no rule is broken" : "(" + *block.broken.begin() + ")");
         }
     }
@@ -296,6 +312,7 @@ static void testBits() {
     using Fp8Rows64 = SharedTile<64, 32>;      // lines of 64 bytes
     using Fp8Rows128 = SharedTile<128, 32>;    // lines of 128 bytes
     using Bf16Rows256 = SharedTile<128, 16>;   // two parts, with lines of 128 bytes
+    using Bf16Keys64 = SharedTile<128, 16, 64>;   // the same with 64 rows
     const bool descriptors =
         // start (3072 + 32) / 16, leading stride 1, stride 8 * 64 / 16, the constant 1, swizzle 4
         Fp8Rows64::columns(3072, 32) == 0x80004020000100c2ull &&
@@ -306,12 +323,16 @@ static void testBits() {
         // the byte 160 of a row: 32 in the second part, at 3072 + 128 * 128
         Bf16Rows256::columns(3072, 160) == 0x40004040000104c2ull &&
         // start (3072 + 16 * 128) / 16, leading stride 128 * 128 / 16
-        Bf16Rows256::rows(3072, 16) == 0x4000404004000140ull;
+        Bf16Rows256::rows(3072, 16) == 0x4000404004000140ull &&
+        // with 64 rows the second part begins at 3072 + 64 * 128, and the leading stride is 64 * 128 / 16
+        Bf16Keys64::columns(3072, 160) == 0x40004040000102c2ull &&
+        Bf16Keys64::rows(3072, 16) == 0x4000404002000140ull && Bf16Keys64::BYTES == 64 * 256;
     report("FA-TMEM descriptors of the tiles", descriptors, "");
     // F32 (0x10), BF16 for A and B (0x480), B transposed (0x10000), n / 8 (<< 17), m / 16 (<< 24)
     const bool instructions = MmaTmemE4m3::instruction(128, 128, false) == 0x08200010u &&
                               MmaTmemE4m3::instruction(128, 64, true) == 0x08110010u &&
                               MmaTmemBf16::instruction(128, 128, false) == 0x08200490u &&
+                              MmaTmemBf16::instruction(128, 64, false) == 0x08100490u &&
                               MmaTmemBf16::instruction(128, 128, true) == 0x08210490u;
     report("FA-TMEM instruction words of the products", instructions, "");
 }
@@ -339,8 +360,10 @@ int launch() {
     testSeparateSum<64, Fp8>("FA-TMEM FP8 the tiles added by an IOp, dense d64 s67->s500", 67, 500, false, 117);
     testSeparateSum<128, Fp8>("FA-TMEM FP8 the tiles added by an IOp, causal d128 s300", 300, 300, true, 118);
     testSeparateSum<128, Bf16>("FA-TMEM bf16 the tiles added by an IOp, causal d128 s200", 200, 200, true, 119);
-    testPeakedRow();
-    testRules();
+    testPeakedRow<128>();
+    testPeakedRow<64>();
+    testRules<128>();
+    testRules<64>();
     if (failures == 0) { return 0; }
     std::cout << failures << " FlashAttentionTmemDPP check(s) FAILED" << std::endl;
     return -1;

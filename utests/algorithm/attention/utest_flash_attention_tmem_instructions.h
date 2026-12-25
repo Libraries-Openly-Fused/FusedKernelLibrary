@@ -174,14 +174,16 @@ struct MovesCheck {
 };
 
 /* D = A B, one product or a sum of them, with every place of A and every order of B: A of 128 rows in shared memory, or
- * packed in tensor memory; B in shared memory as 128 rows that are the columns of B (as K), or as the rows of B (as V). */
-template <typename T, int D, bool A_IN_TENSOR_MEMORY, bool TRANSPOSE_B>
+ * packed in tensor memory; B in shared memory as KEYS rows that are the columns of B (as K), or as the rows of B (as V). */
+template <typename T, int D, bool A_IN_TENSOR_MEMORY, bool TRANSPOSE_B, int KEYS = 128>
 struct ProductsCheck {
     static constexpr int DEPTH = 32 / static_cast<int>(sizeof(T));
-    using Tile = attention_tmem_detail::SharedTile<D, DEPTH>;
-    static constexpr int SMEM_BYTES = 2 * Tile::BYTES + 16;
-    static constexpr int N = TRANSPOSE_B ? D : 128;
-    static constexpr int PRODUCTS = A_IN_TENSOR_MEMORY && TRANSPOSE_B ? 128 / DEPTH : D / DEPTH;
+    using TileOfA = attention_tmem_detail::SharedTile<D, DEPTH>;
+    using TileOfB = attention_tmem_detail::SharedTile<D, DEPTH, KEYS>;
+    static constexpr int SMEM_BYTES = TileOfA::BYTES + TileOfB::BYTES + 16;
+    static constexpr int N = TRANSPOSE_B ? D : KEYS;
+    static constexpr int PRODUCTS = A_IN_TENSOR_MEMORY && TRANSPOSE_B ? KEYS / DEPTH : D / DEPTH;
+    static constexpr int D_AT = KEYS > D ? KEYS : D;   // the column of D, where the DPP has O
     // The elements in a row of A
     static constexpr int ROW_OF_A = A_IN_TENSOR_MEMORY ? PRODUCTS * DEPTH : D;
     struct Arguments {
@@ -196,20 +198,20 @@ struct ProductsCheck {
     template <typename Product>
     static __host__ __device__ void exec(const Product& product, const Arguments& x) {
         auto machine = Product::Operation::machine(product);
-        const uint32_t a = machine.sharedMemory(), b = a + Tile::BYTES, phases = b + Tile::BYTES;
+        const uint32_t a = machine.sharedMemory(), b = a + TileOfA::BYTES, phases = b + TileOfB::BYTES;
         const uint32_t tensor = startBlock(machine, phases), lanes = lanesOfWarp(machine, tensor);
         const int thread = machine.thread();
         float d[N];
         for (int c = 0; c < N; ++c) d[c] = NAN;   // the first product must not use the old D
-        machine.store(lanes + O_AT, d);
+        machine.store(lanes + D_AT, d);
         if constexpr (A_IN_TENSOR_MEMORY) {
             uint32_t words[PRODUCTS * 8];
             for (int w = 0; w < PRODUCTS * 8; ++w) words[w] = reinterpret_cast<const uint32_t*>(x.a)[thread * PRODUCTS * 8 + w];
             machine.store(lanes, words);
         } else {
-            copyTile<Tile>(machine, a, x.a, x.rowsOfA);
+            copyTile<TileOfA>(machine, a, x.a, x.rowsOfA);
         }
-        copyTile<Tile>(machine, b, x.b, x.rowsOfB);
+        copyTile<TileOfB>(machine, b, x.b, x.rowsOfB);
         machine.waitStores();
         machine.fenceBeforeBarrier();
         machine.waitCopies();
@@ -218,14 +220,15 @@ struct ProductsCheck {
         if (machine.issues()) {
             machine.fenceAfterBarrier();
             for (int j = 0; j < x.products; ++j) {
-                const uint64_t ofA = A_IN_TENSOR_MEMORY ? static_cast<uint64_t>(tensor + j * 8) : Tile::columns(a, j * 32);
-                const uint64_t ofB = TRANSPOSE_B ? Tile::rows(b, j * DEPTH) : Tile::columns(b, j * 32);
-                static_cast<void>(TmemOperands{ tensor + O_AT, ofA, ofB, 128, N, A_IN_TENSOR_MEMORY, TRANSPOSE_B, j > 0 } | product);
+                const uint64_t ofA = A_IN_TENSOR_MEMORY ? static_cast<uint64_t>(tensor + j * 8) : TileOfA::columns(a, j * 32);
+                const uint64_t ofB = TRANSPOSE_B ? TileOfB::rows(b, j * DEPTH) : TileOfB::columns(b, j * 32);
+                static_cast<void>(TmemOperands{ tensor + D_AT, ofA, ofB, 128, N, A_IN_TENSOR_MEMORY, TRANSPOSE_B, j > 0 } |
+                                  product);
             }
             machine.commit(phases);
         }
         machine.waitProducts(phases, 0);
-        machine.load(d, lanes + O_AT);
+        machine.load(d, lanes + D_AT);
         machine.waitLoads();
         for (int c = 0; c < N; ++c) x.d[thread * N + c] = d[c];
         endBlock(machine, tensor);
@@ -529,11 +532,10 @@ static std::vector<float> productOf(const std::vector<float>& a, const std::vect
 }
 
 // What the products read from a tile in shared memory: count vectors of products * DEPTH elements
-template <typename T, int D>
+template <typename Tile, typename T>
 static std::vector<float> readTile(const std::vector<T>& x, const int rows, const int count, const int products,
                                    const bool transposed, const Reading reading) {
     constexpr int DEPTH = 32 / static_cast<int>(sizeof(T));
-    using Tile = attention_tmem_detail::SharedTile<D, DEPTH>;
     std::vector<char> shared(Tile::BYTES, 0);
     const char* const bytes = reinterpret_cast<const char*>(x.data());
     for (int from = 0; from < rows * Tile::ROW_B; from += 16) {
@@ -560,12 +562,12 @@ static std::string nameOf(const std::string& matrix, const Reading reading) {
            (reading.order ? "" : " " + matrix + " in the other order");
 }
 
-template <typename T, int D, bool A_IN_TENSOR_MEMORY, bool TRANSPOSE_B, typename Place>
-static Result testProducts(Place& place, const int products, const int rowsOfA = 128, const int rowsOfB = 128) {
-    using Check = ProductsCheck<T, D, A_IN_TENSOR_MEMORY, TRANSPOSE_B>;
+template <typename T, int D, bool A_IN_TENSOR_MEMORY, bool TRANSPOSE_B, int KEYS = 128, typename Place>
+static Result testProducts(Place& place, const int products, const int rowsOfA = 128, const int rowsOfB = KEYS) {
+    using Check = ProductsCheck<T, D, A_IN_TENSOR_MEMORY, TRANSPOSE_B, KEYS>;
     constexpr int N = Check::N;
     const int k = products * Check::DEPTH;
-    const std::vector<T> a = smallIntegers<T>(128 * Check::ROW_OF_A, 1), b = smallIntegers<T>(128 * D, 2);
+    const std::vector<T> a = smallIntegers<T>(128 * Check::ROW_OF_A, 1), b = smallIntegers<T>(KEYS * D, 2);
     const typename Place::template Buffer<T> bufferA(a), bufferB(b);
     typename Place::template Buffer<float> d(128 * N);
     place.template run<T, Check>({ reinterpret_cast<const char*>(bufferA.ptr), reinterpret_cast<const char*>(bufferB.ptr), d.ptr,
@@ -589,8 +591,8 @@ static Result testProducts(Place& place, const int products, const int rowsOfA =
         const Reading ofA{ (n & 8) == 0, (n & 16) == 0, (n & 32) == 0 }, ofB{ (n & 1) == 0, (n & 2) == 0, (n & 4) == 0 };
         if (A_IN_TENSOR_MEMORY && n >= 8) break;
         const std::vector<float> readA =
-            A_IN_TENSOR_MEMORY ? elementsOfA : readTile<T, D>(a, rowsOfA, 128, products, false, ofA);
-        const std::vector<float> readB = readTile<T, D>(b, rowsOfB, N, products, TRANSPOSE_B, ofB);
+            A_IN_TENSOR_MEMORY ? elementsOfA : readTile<typename Check::TileOfA>(a, rowsOfA, 128, products, false, ofA);
+        const std::vector<float> readB = readTile<typename Check::TileOfB>(b, rowsOfB, N, products, TRANSPOSE_B, ofB);
         if (wrongValues(got, productOf(readA, readB, k), N).empty()) {
             const std::string nameOfA = nameOf("A", ofA), nameOfB = nameOf("B", ofB);
             return { false, wrong + ". It is the result of" + nameOfA + (nameOfA.empty() || nameOfB.empty() ? "" : " and") + nameOfB };
@@ -759,7 +761,7 @@ public:
 
 struct BlocksOnGpu {
     int atOnce = 0;               // the most blocks that had their tensor memory at the same time on one SM
-    double cyclesOfTile = 0.0;    // of a tile of 128 keys in a block
+    double cyclesOfTile = 0.0;    // for 128 keys in a block: a tile of 128, or two of 64
     double products = 0.0, copies = 0.0, barriers = 0.0;   // the parts of them
 };
 static BlocksOnGpu blocksOf(const std::vector<BlockTimes>& times, const int tiles) {
@@ -783,7 +785,8 @@ static BlocksOnGpu blocksOf(const std::vector<BlockTimes>& times, const int tile
     return result;
 }
 
-template <typename T, int D, bool KEEPS_PERMIT>
+// mostThatFit: the blocks that have shared memory, registers and tensor memory on one SM
+template <typename T, int D, int TILE_KEYS, bool KEEPS_PERMIT>
 static BlocksOnGpu runBlocks(int& mostThatFit) {
     const FlashAttentionMmaDetails details{ 128, 1024, 1024, false };
     const size_t n = static_cast<size_t>(details.batchHeads) * details.seqK * D;
@@ -802,24 +805,24 @@ static BlocksOnGpu runBlocks(int& mostThatFit) {
     using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, std::decay_t<decltype(read)>, std::decay_t<decltype(read)>,
                                       std::decay_t<decltype(read)>, std::decay_t<decltype(stages)>,
                                       std::decay_t<decltype(products)>, std::decay_t<decltype(softmax)>,
-                                      std::decay_t<decltype(output)>>;
+                                      std::decay_t<decltype(output)>, TILE_KEYS, TILE_KEYS>;
     Stream stream;
     executeOperations<DPP>(stream, details, read, read, read, stages, products, softmax, output);
     stream.sync();
     gpuErrchk(cudaGetLastError());
-    mostThatFit = attention_mma_detail::blocksPerMultiprocessor<DPP>(typename DPP::KernelArguments{});
+    mostThatFit = std::min(attention_mma_detail::blocksPerMultiprocessor<DPP>(typename DPP::KernelArguments{}),
+                           TENSOR_COLUMNS / DPP::COLUMNS);
     return blocksOf(times.download(), details.seqK / 128);
 }
 
-template <typename T, int D>
+template <typename T, int D, int TILE_KEYS = 128>
 static Result testBlocks() {
-    int fit = 0;
-    const BlocksOnGpu blocks = runBlocks<T, D, false>(fit), kept = runBlocks<T, D, true>(fit);
+    int expected = 0;
+    const BlocksOnGpu blocks = runBlocks<T, D, TILE_KEYS, false>(expected), kept = runBlocks<T, D, TILE_KEYS, true>(expected);
     const auto number = [](const double x) { return std::to_string(static_cast<int>(x + 0.5)); };
-    const int expected = std::min(fit, 2);   // tensor memory has the columns of two
     return { blocks.atOnce >= expected,
              number(blocks.atOnce) + " at once, " + number(expected) + " expected (" + number(kept.atOnce) +
-                 " if they keep the right to allocate); " + number(blocks.cyclesOfTile) + " cycles for a tile of 128 keys, waiting " +
+                 " if they keep the right to allocate); " + number(blocks.cyclesOfTile) + " cycles for 128 keys, waiting " +
                  "for the products " + number(100.0 * blocks.products) + " %, the copies " + number(100.0 * blocks.copies) +
                  " %, the barriers " + number(100.0 * blocks.barriers) + " %" };
 }
@@ -905,12 +908,32 @@ static std::vector<Check<Place>> allChecks() {
                        [](Place& place) { return testSum<Fp8>(place); } });
     checks.push_back({ "the bits of the sum, bf16", "FlashAttentionTmemProducts::SUM",
                        [](Place& place) { return testSum<Bf16>(place); } });
+    // What only the DPP with TILE_KEYS = 64 needs
+    checks.push_back({ "tiles of 64 keys: allocation of 128 columns", "TmemMachine::allocate, tensorMemory, release",
+                       [](Place& place) { return testAllocation(place, 128); } });
+    forCases("tiles of 64 keys: the sum of the products S = Q K^T", "FlashAttentionTmemDPP::multiplyQK; SharedTile::columns",
+             [](Place& place, const auto c) {
+                 using C = std::decay_t<decltype(c)>;
+                 return testProducts<typename C::Type, C::HEAD_DIM, false, false, 64>(
+                     place, ProductsCheck<typename C::Type, C::HEAD_DIM, false, false, 64>::PRODUCTS);
+             });
+    forCases("tiles of 64 keys: the products O = P V", "FlashAttentionTmemDPP::multiplyPV; SharedTile::rows",
+             [](Place& place, const auto c) {
+                 using C = std::decay_t<decltype(c)>;
+                 return testProducts<typename C::Type, C::HEAD_DIM, true, true, 64>(
+                     place, ProductsCheck<typename C::Type, C::HEAD_DIM, true, true, 64>::PRODUCTS);
+             });
 #if defined(FKL_TEST_TCGEN05)
     if constexpr (Place::GPU) {
         forCases("blocks at once on one SM", "TmemMachine::allocate (relinquish_alloc_permit)", [](Place&, const auto c) {
             using C = std::decay_t<decltype(c)>;
             return testBlocks<typename C::Type, C::HEAD_DIM>();
         });
+        forCases("tiles of 64 keys: blocks at once on one SM", "FlashAttentionTmemDPP with TILE_KEYS = 64",
+                 [](Place&, const auto c) {
+                     using C = std::decay_t<decltype(c)>;
+                     return testBlocks<typename C::Type, C::HEAD_DIM, 64>();
+                 });
     }
 #endif
     return checks;

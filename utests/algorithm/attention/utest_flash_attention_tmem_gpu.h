@@ -34,9 +34,9 @@
  * With FKL_TEST_TCGEN05 defined, in a build for sm_100a, sm_103a or sm_110a, the same calls are also made with the real
  * products, MmaTmemE4m3 and MmaTmemBf16.
  *
- * References: the oracle in double precision, and FlashAttentionMmaDPP with tiles of 128 keys. The second one uses the same
- * maximum for the probabilities of a tile, so its output is almost the same: it adds in another order, and now and then a
- * probability at the limit between two values of its type is rounded to the other one. */
+ * References: the oracle in double precision, and FlashAttentionMmaDPP with the same tiles of keys. The second one uses the
+ * same maximum for the probabilities of a tile, so its output is almost the same: it adds in another order, and now and then
+ * a probability at the limit between two values of its type is rounded to the other one. */
 
 // The oldest architecture that this file is compiled for (890 for sm_89), 0 if it is not known
 constexpr int oldestArchitecture() {
@@ -174,7 +174,7 @@ static size_t elementsOfOutput(const FlashAttentionMmaDetails& details, const in
 
 // FlashAttentionTmemDPP with these products. Without shared memory the kernel is launched here, because its executor asks
 // for the shared memory of the tiles
-template <int D, int SCORE_COLUMNS, typename T, typename Products, typename Softmax, typename OutputIOp>
+template <int D, int SCORE_COLUMNS, int TILE_KEYS, typename T, typename Products, typename Softmax, typename OutputIOp>
 static void tmemAttention(const FlashAttentionMmaDetails& details, const DeviceInputs<T>& in, const Products& products,
                           const Softmax& softmax, const OutputIOp& output, const bool withSharedMemory) {
     const auto q = makeAttentionRead<T>(in.q.ptr, details.batchHeads, details.seqQ, D);
@@ -183,12 +183,13 @@ static void tmemAttention(const FlashAttentionMmaDetails& details, const DeviceI
     const auto stages = make_tuple(NoStage{}, NoStage{}, NoStage{});
     Stream stream;
     if (withSharedMemory) {
-        using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, void, void, void, void, void, void, void, SCORE_COLUMNS>;
+        using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, void, void, void, void, void, void, void, SCORE_COLUMNS,
+                                          TILE_KEYS>;
         executeOperations<DPP>(stream, details, q, k, v, stages, products, softmax, output);
     } else {
         using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, D, std::decay_t<decltype(q)>, std::decay_t<decltype(k)>,
                                           std::decay_t<decltype(v)>, std::decay_t<decltype(stages)>, Products, Softmax,
-                                          OutputIOp, SCORE_COLUMNS>;
+                                          OutputIOp, SCORE_COLUMNS, TILE_KEYS>;
         const dim3 grid((details.seqQ + DPP::TILE_Q - 1) / DPP::TILE_Q, details.batchHeads);
         launchDPP_Kernel<DPP><<<grid, DPP::THREADS, 0, stream.getCUDAStream()>>>(details, q, k, v, stages, products, softmax,
                                                                                 output);
@@ -198,10 +199,12 @@ static void tmemAttention(const FlashAttentionMmaDetails& details, const DeviceI
 }
 
 // The same call with the emulated products. sum: nothing, or the third product
-template <int D, int SCORE_COLUMNS, typename T, typename Softmax, typename OutputIOp, typename... Sum>
+template <int D, int SCORE_COLUMNS, int TILE_KEYS, typename T, typename Softmax, typename OutputIOp, typename... Sum>
 static void emulatedAttention(const FlashAttentionMmaDetails& details, const DeviceInputs<T>& in, const Softmax& softmax,
                               const OutputIOp& output, const Reading readingB, const Sum&... sum) {
-    constexpr uint32_t SHARED_B = 5 * attention_tmem_detail::SharedTile<D, 32 / sizeof(T)>::BYTES + 16;
+    constexpr int DEPTH = 32 / static_cast<int>(sizeof(T));
+    constexpr uint32_t SHARED_B = attention_tmem_detail::SharedTile<D, DEPTH>::BYTES +
+                                  4 * attention_tmem_detail::SharedTile<D, DEPTH, TILE_KEYS>::BYTES + 16;
     int device = 0, largestShared = 0;
     gpuErrchk(cudaGetDevice(&device));
     gpuErrchk(cudaDeviceGetAttribute(&largestShared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
@@ -211,11 +214,11 @@ static void emulatedAttention(const FlashAttentionMmaDetails& details, const Dev
     const DeviceBuffer<char> shared(fits ? 1 : blocks * SHARED_B);
     const GpuMemories memories{ tensor.ptr, fits ? nullptr : shared.ptr, SHARED_B, readingB };
     const auto product = GpuProduct<T>::build(memories);
-    tmemAttention<D, SCORE_COLUMNS>(details, in, make_tuple(product, product, sum...), softmax, output, fits);
+    tmemAttention<D, SCORE_COLUMNS, TILE_KEYS>(details, in, make_tuple(product, product, sum...), softmax, output, fits);
 }
 
-// FlashAttentionMmaDPP with tiles of 128 keys
-template <int D, typename T, typename Softmax>
+// FlashAttentionMmaDPP with tiles of TILE_KEYS keys
+template <int D, int TILE_KEYS, typename T, typename Softmax>
 static std::vector<float> mmaAttention(const FlashAttentionMmaDetails& details, const DeviceInputs<T>& in,
                                        const Softmax& softmax) {
     constexpr bool FP8 = sizeof(T) == 1;
@@ -231,7 +234,7 @@ static std::vector<float> mmaAttention(const FlashAttentionMmaDetails& details, 
     using DPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, D, AttentionStaging::COPY, AttentionStaging::COPY,
                                      std::decay_t<decltype(q)>, std::decay_t<decltype(k)>, std::decay_t<decltype(v)>,
                                      std::decay_t<decltype(stages)>, std::decay_t<decltype(products)>, Softmax,
-                                     std::decay_t<decltype(output)>, BLOCK_Q, 128, NUM_WARPS>;
+                                     std::decay_t<decltype(output)>, BLOCK_Q, TILE_KEYS, NUM_WARPS>;
     Stream stream;
     executeOperations<DPP>(stream, details, q, k, v, stages, products, softmax, output);
     stream.sync();
@@ -242,18 +245,19 @@ static std::vector<float> mmaAttention(const FlashAttentionMmaDetails& details, 
 // The output of the call with every kind of products that this build has, and the name of the kind
 static const std::string EMULATED = "emulated", REAL = "tcgen05";
 using Outputs = std::vector<std::pair<std::string, std::vector<float>>>;
-template <int D, int SCORE_COLUMNS, typename T, typename Softmax, typename... Sum>
+template <int D, int SCORE_COLUMNS, int TILE_KEYS, typename T, typename Softmax, typename... Sum>
 static Outputs outputsOf(const FlashAttentionMmaDetails& details, const DeviceInputs<T>& in, const Softmax& softmax,
                          const Sum&... sum) {
     Outputs outputs;
     const DeviceBuffer<float> o(elementsOfOutput(details, D));
-    emulatedAttention<D, SCORE_COLUMNS>(details, in, softmax, pairsOfFloats<D>(o.ptr, details), Reading{}, sum...);
+    emulatedAttention<D, SCORE_COLUMNS, TILE_KEYS>(details, in, softmax, pairsOfFloats<D>(o.ptr, details), Reading{},
+                                                   sum...);
     outputs.emplace_back(EMULATED, o.download());
 #if defined(FKL_TEST_TCGEN05)
     const DeviceBuffer<float> real(elementsOfOutput(details, D));
     const auto product = MmaTmem<T>::build();
-    tmemAttention<D, SCORE_COLUMNS>(details, in, make_tuple(product, product, sum...), softmax,
-                                    pairsOfFloats<D>(real.ptr, details), true);
+    tmemAttention<D, SCORE_COLUMNS, TILE_KEYS>(details, in, make_tuple(product, product, sum...), softmax,
+                                               pairsOfFloats<D>(real.ptr, details), true);
     outputs.emplace_back(REAL, real.download());
 #endif
     return outputs;
@@ -288,7 +292,7 @@ static void checkOutputs(const std::string& name, const Outputs& outputs, const 
     }
 }
 
-// The usual attention on random values, S read once and in parts of 32 columns
+// The usual attention on random values: S read once and in parts of 32 columns, and with tiles of 64 keys
 template <int D, typename T>
 static void testAttention(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
                           const unsigned seed) {
@@ -300,12 +304,15 @@ static void testAttention(const std::string& name, const int bh, const int seqQ,
                                       Exp2ScaledProbability::build(scale2));
     const DeviceInputs<T> in(q, k, v);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
-    const std::vector<float> mma = mmaAttention<D>(details, in, softmax);
-    checkOutputs<T>(name, outputsOf<D, 128>(details, in, softmax), exact, mma);
-    checkOutputs<T>(name + ", S in parts of 32", outputsOf<D, 32>(details, in, softmax), exact, mma);
+    const std::vector<float> mma = mmaAttention<D, 128>(details, in, softmax);
+    checkOutputs<T>(name, outputsOf<D, 128, 128>(details, in, softmax), exact, mma);
+    checkOutputs<T>(name + nameOfTiles<32, 128>(), outputsOf<D, 32, 128>(details, in, softmax), exact, mma);
+    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact,
+                    mmaAttention<D, 64>(details, in, softmax));
 }
 
-// Scores that depend on the row and the key, with S in parts of 64 columns
+// Scores that depend on the row and the key, with 64 columns of S in registers: a half of a tile of 128 keys, and all the
+// ones of a tile of 64
 template <int D, typename T>
 static void testBand(const std::string& name, const int seqQ, const int seqK, const bool causal, const int window,
                      const unsigned seed) {
@@ -322,7 +329,10 @@ static void testBand(const std::string& name, const int seqQ, const int seqK, co
         return std::abs(row - key) >= window ? -INFINITY : s + bias * std::abs(row - key);
     };
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, change);
-    checkOutputs<T>(name, outputsOf<D, 64>(details, in, softmax), exact, mmaAttention<D>(details, in, softmax));
+    checkOutputs<T>(name + nameOfTiles<64, 128>(), outputsOf<D, 64, 128>(details, in, softmax), exact,
+                    mmaAttention<D, 128>(details, in, softmax));
+    checkOutputs<T>(name + nameOfTiles<64, 64>(), outputsOf<D, 64, 64>(details, in, softmax), exact,
+                    mmaAttention<D, 64>(details, in, softmax));
 }
 
 /* One key whose score is 8 above the ones of 4095 others, which have the same v = 1 (testPeakedRow of
@@ -342,13 +352,14 @@ static void testPeakedRow() {
                                       Exp2ScaledProbability::build(scale2));
     const DeviceInputs<T> in(q, k, v);
     const std::vector<double> exact = oracle<D>(details, q.exact, k.exact, v.exact, nullptr);
-    const std::vector<float> mma = mmaAttention<D>(details, in, softmax);
+    const std::vector<float> mma = mmaAttention<D, 128>(details, in, softmax);
     const Bounds bounds{ 4e-3, 4e-3 }, toMma = isSm89 ? Bounds{ 1.0, 1.0 } : Bounds{ 8e-3, 8e-3 };
     const std::string name = "FA-TMEM GPU FP8 one key 8 above 4095 others, d64, ";
-    for (const auto& [kind, got] : outputsOf<D, 128>(details, in, softmax)) {
+    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, softmax)) {
         checkOutput(name + kind, got, exact, mma, bounds, toMma);
     }
-    for (const auto& [kind, got] : outputsOf<D, 128>(details, in, softmax, Add<float, float, float, UnaryType>::build())) {
+    const auto sum = Add<float, float, float, UnaryType>::build();
+    for (const auto& [kind, got] : outputsOf<D, 128, 128>(details, in, softmax, sum)) {
         checkOutput(name + "the tiles added by an IOp, " + kind, got, exact, mma, bounds, toMma);
     }
 }
@@ -369,11 +380,11 @@ static void testOutputAndSwizzle() {
     const size_t n = elementsOfOutput(details, D);
     const DeviceBuffer<float> floats(n), mistake(n);
     const DeviceBuffer<__nv_bfloat16> halves(n);
-    emulatedAttention<D, 128>(details, in, softmax, pairsOfFloats<D>(floats.ptr, details), Reading{});
-    emulatedAttention<D, 128>(details, in, softmax, Float2ToBf16x2::build().then(PerThreadWrite<ND::_3D, uint>::build(
+    emulatedAttention<D, 128, 128>(details, in, softmax, pairsOfFloats<D>(floats.ptr, details), Reading{});
+    emulatedAttention<D, 128, 128>(details, in, softmax, Float2ToBf16x2::build().then(PerThreadWrite<ND::_3D, uint>::build(
         RawPtr<ND::_3D, uint>{ reinterpret_cast<uint*>(halves.ptr),
                                PtrDims<ND::_3D>(D / 2, details.seqQ, details.batchHeads, 1, D * sizeof(__nv_bfloat16)) })),
-                              Reading{});
+                                   Reading{});
     const std::vector<float> expected = floats.download();
     const std::vector<__nv_bfloat16> got = halves.download();
     size_t different = 0;   // a NaN is not equal to anything
@@ -381,7 +392,7 @@ static void testOutputAndSwizzle() {
     report("FA-TMEM GPU FP8 dense d64 b2 s200->s300, output in bf16", different == 0,
            std::to_string(different) + " elements are not the fp32 ones, rounded");
 
-    emulatedAttention<D, 128>(details, in, softmax, pairsOfFloats<D>(mistake.ptr, details), Reading{ false });
+    emulatedAttention<D, 128, 128>(details, in, softmax, pairsOfFloats<D>(mistake.ptr, details), Reading{ false });
     const Bounds error = differences(mistake.download(), oracle<D>(details, q.exact, k.exact, v.exact, nullptr));
     report("FA-TMEM GPU a product that reads K and V without the swizzle", error.mean > BOUNDS<T>.mean,
            "the mean error is " + std::to_string(error.mean) + ", it has to be seen");

@@ -37,8 +37,8 @@
  *   Operation::machine(iop) gives the object that the DPP asks for everything it does besides the IOps (TmemMachine has
  *   the list of the functions). Both products have the same machine. With other products, and their machine, the same
  *   exec runs elsewhere: the unit tests run it on the CPU.
- * - One block has 128 threads and one tile of 128 queries; a tile of K and V has 128 keys. Thread t computes the row of
- *   query t: tcgen05.ld gives it complete, so there are no exchanges between lanes.
+ * - One block has 128 threads and one tile of 128 queries; a tile of K and V has 128 keys, or 64 (TILE_KEYS). Thread t
+ *   computes the row of query t: tcgen05.ld gives it complete, so there are no exchanges between lanes.
  * - The first product of a tile is D = A B: the products need no start value, and get<0> and get<1> of the INIT IOp are
  *   not used.
  * - The stages are NoStage: the bytes of Q, K and V are copied (AttentionStaging::COPY), so the reads are
@@ -48,17 +48,21 @@
  *   tiles, D = P V + D. With it every tile is D = P V, and the IOp adds it to the output: for tensor cores that keep
  *   fewer bits of D than the sum needs.
  *
- * The tiles of a causal call that are completely above the diagonal are not executed: the block of the queries from q0
- * on runs the keys below min(seqK, q0 + 128). Only the last tile of a block can cross the diagonal or the end of the
- * keys, and it uses SCORE_EDGE and PROBABILITY_EDGE.
+ * The tiles of a causal call that are completely above the diagonal are not executed: a block runs the tiles of keys up to
+ * the one of its last query. Only the tiles from the key of its first query on can cross the diagonal, and only the last
+ * tile the end of the keys: these tiles use SCORE_EDGE and PROBABILITY_EDGE.
  *
- * Tensor memory (columns of 128 lanes x 32 bits): the scores S of a tile, 128 columns; the probabilities P over the
- * first 32 (DEPTH 32) or 64 (DEPTH 16) of them; the output O, HEAD_DIM columns; with a third product, HEAD_DIM more.
- * Shared memory: Q, and two buffers of K and V.
+ * Tensor memory (columns of 128 lanes x 32 bits): the scores S of a tile, a column per key; the probabilities P over the
+ * first of them, 4 (DEPTH 32) or 2 (DEPTH 16) in a column; the output O, HEAD_DIM columns; with a third product, HEAD_DIM
+ * more. Shared memory: Q, and two buffers of K and V.
  *
- * SCORE_COLUMNS: the columns of S that a thread holds in registers at a time. With 128 (the default) it reads S once.
- * With 32 or 64 it holds fewer and reads S twice, first for the maximum of the row and then for the probabilities, and
- * writes the P of each part over columns it has read already. */
+ * SCORE_COLUMNS: the columns of S that a thread holds in registers at a time. With all the columns of a tile (128, the
+ * default) it reads S once. With fewer, 32 or 64, it reads S twice, first for the maximum of the row and then for the
+ * probabilities, and writes the P of each part over columns it has read already.
+ *
+ * TILE_KEYS: the keys of a tile of K and V, 128 (the default) or 64, with a SCORE_COLUMNS of 64 or 32. Tiles of 64 keys
+ * need less shared memory, so that more blocks fit on an SM (bf16 with HEAD_DIM 128: 96 KB for a block instead of 160 KB),
+ * but twice as many waits and barriers. */
 
 #include <fused_kernel/algorithms/attention/attention_operations.h>
 #include <fused_kernel/algorithms/attention/flash_attention_mma.h>
@@ -348,13 +352,13 @@ using attention_mma_detail::computeTakes;
 using attention_mma_detail::ElementOf;
 using attention_mma_detail::IsTupleOf;
 
-/* A tile of 128 rows (queries or keys) of HEAD_DIM elements in shared memory, as the descriptors of its products say it: a
- * row of 256 bytes is in two parts, one after the other, and every part has lines of 64 or 128 bytes, swizzled. The swizzle
- * (PTX ISA, "Shared Memory Layout and Swizzling") exchanges the 16-byte pieces of a line: the bits 4-6 of the offset XOR
- * the bits 7-9 for lines of 128 bytes, the bits 4-5 XOR the bits 7-8 for lines of 64 bytes. */
-template <int HEAD_DIM, int DEPTH>
+/* A tile of TILE_ROWS rows (queries or keys) of HEAD_DIM elements in shared memory, as the descriptors of its products say
+ * it: a row of 256 bytes is in two parts, one after the other, and every part has lines of 64 or 128 bytes, swizzled. The
+ * swizzle (PTX ISA, "Shared Memory Layout and Swizzling") exchanges the 16-byte pieces of a line: the bits 4-6 of the offset
+ * XOR the bits 7-9 for lines of 128 bytes, the bits 4-5 XOR the bits 7-8 for lines of 64 bytes. */
+template <int HEAD_DIM, int DEPTH, int TILE_ROWS = 128>
 struct SharedTile {
-    static constexpr int ROWS = 128;
+    static constexpr int ROWS = TILE_ROWS;
     static constexpr int ROW_B = HEAD_DIM * (32 / DEPTH);
     static constexpr int LINE_B = ROW_B < 128 ? ROW_B : 128;
     static constexpr int PART_B = ROWS * LINE_B;
@@ -368,7 +372,7 @@ struct SharedTile {
         const uint32_t o = offset(row, byte);
         return o ^ (((o >> 7) & static_cast<uint32_t>(LINE_B / 16 - 1)) << 4);
     }
-    // The descriptor of 128 rows of DEPTH elements, from byte on of every row of the tile at an address (A, or B not
+    // The descriptor of all the rows of the tile at an address, DEPTH elements from byte on of every row (A, or B not
     // transposed): the leading stride of a swizzled matrix like this one is not used, and has to be 1
     FK_HOST_DEVICE_FUSE uint64_t columns(const uint32_t tile, const int byte) {
         return descriptor(tile + offset(0, byte), 16);
@@ -638,16 +642,16 @@ inline constexpr bool reportIOps =
 // Without the IOp types (void) this is the short type: its executor takes them from the arguments
 template <ParArch PA, int HEAD_DIM, typename QIOp = void, typename KIOp = void, typename VIOp = void,
           typename Stages = void, typename Products = void, typename Softmax = void, typename OutputIOp = void,
-          int SCORE_COLUMNS = 128>
+          int SCORE_COLUMNS = 128, int TILE_KEYS = 128>
 struct FlashAttentionTmemDPP;
 
 template <int HEAD_DIM, typename QIOp, typename KIOp, typename VIOp, typename Stages, typename Products,
-          typename Softmax, typename OutputIOp, int SCORE_COLUMNS>
+          typename Softmax, typename OutputIOp, int SCORE_COLUMNS, int TILE_KEYS>
 struct FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp,
-                             SCORE_COLUMNS> {
+                             SCORE_COLUMNS, TILE_KEYS> {
 private:
     using SelfType = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax,
-                                           OutputIOp, SCORE_COLUMNS>;
+                                           OutputIOp, SCORE_COLUMNS, TILE_KEYS>;
     using SM = FlashAttentionMmaSoftmax;
     using PR = FlashAttentionTmemProducts;
 public:
@@ -656,31 +660,40 @@ public:
     static_assert(HEAD_DIM == 64 || HEAD_DIM == 128, "FlashAttentionTmemDPP: HEAD_DIM is 64 or 128");
     static_assert(SCORE_COLUMNS == 32 || SCORE_COLUMNS == 64 || SCORE_COLUMNS == 128,
                   "FlashAttentionTmemDPP: SCORE_COLUMNS is 32, 64 or 128");
+    static_assert(TILE_KEYS == 64 || TILE_KEYS == 128, "FlashAttentionTmemDPP: TILE_KEYS is 64 or 128");
+    static_assert(SCORE_COLUMNS <= TILE_KEYS, "FlashAttentionTmemDPP: SCORE_COLUMNS is at most TILE_KEYS");
 
-    static constexpr int THREADS = 128, TILE_Q = 128, TILE_KV = 128;
+    static constexpr int THREADS = 128, TILE_Q = 128, TILE_KV = TILE_KEYS;
     static constexpr int DEPTH = attention_tmem_detail::ProductsCheck<Products>::DEPTH;
     // The products of the tiles are added by the third IOp, not by the tensor cores
     static constexpr bool SEPARATE_SUM = attention_tmem_detail::SumCheck<Products>::present;
 
     // Shared memory: the tile of Q, the first buffers of K and V, the second ones, the counter of the commits (8 bytes) and
     // the address of the tensor memory (4 bytes)
-    using Tile = attention_tmem_detail::SharedTile<HEAD_DIM, DEPTH>;
-    static constexpr int SMEM_BYTES = 5 * Tile::BYTES + 16;
+    using QTile = attention_tmem_detail::SharedTile<HEAD_DIM, DEPTH, TILE_Q>;
+    using KVTile = attention_tmem_detail::SharedTile<HEAD_DIM, DEPTH, TILE_KV>;
+    static constexpr int PHASES_AT = QTile::BYTES + 4 * KVTile::BYTES;
+    static constexpr int SMEM_BYTES = PHASES_AT + 16;
 
-    // Tensor memory, in columns: a word of P has DEPTH / 8 probabilities. The number of columns allocated is a power of 2
-    static constexpr int SCORES = 0, PROBABILITIES = 0, OUTPUT = TILE_KV, LAST_PRODUCT = OUTPUT + HEAD_DIM;
+    // Tensor memory, in columns: a word of P has DEPTH / 8 probabilities; the output starts at a multiple of its width. The
+    // number of columns allocated is a power of 2
+    static constexpr int SCORES = 0, PROBABILITIES = 0, OUTPUT = TILE_KV > HEAD_DIM ? TILE_KV : HEAD_DIM;
+    static constexpr int LAST_PRODUCT = OUTPUT + HEAD_DIM;
     static constexpr int PACKED = DEPTH / 8;
-    static constexpr int COLUMNS = SEPARATE_SUM && HEAD_DIM == 128 ? 512 : 256;
-    static_assert(OUTPUT + HEAD_DIM * (SEPARATE_SUM ? 2 : 1) <= COLUMNS, "FlashAttentionTmemDPP: too few columns");
+    static constexpr int USED_COLUMNS = OUTPUT + HEAD_DIM * (SEPARATE_SUM ? 2 : 1);
+    static constexpr int COLUMNS = USED_COLUMNS <= 128 ? 128 : USED_COLUMNS <= 256 ? 256 : 512;
+    static_assert(USED_COLUMNS <= COLUMNS, "FlashAttentionTmemDPP: too few columns");
     // The columns of the output in registers at a time
     static constexpr int OUTPUT_COLUMNS = 16;
 
     // The arguments of the kernel of this DPP, launchDPP_Kernel<DPP, KernelArguments...> (for the shared-memory attribute)
     using KernelArguments = TypeList<FlashAttentionMmaDetails, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp>;
 
-    // The tiles of keys that the block of the queries from firstRow on executes
+    // The tiles of keys that the block of the queries from firstRow on executes. causal: up to the one of its last query,
+    // which can be another one in a block that is not full only if the tiles are shorter than the one of Q
     FK_HOST_DEVICE_STATIC int tilesOfBlock(const FlashAttentionMmaDetails& details, const int firstRow) {
-        const int keys = details.causal ? ::min(details.seqK, firstRow + TILE_Q) : details.seqK;
+        const int endRow = TILE_KV < TILE_Q ? ::min(details.seqQ, firstRow + TILE_Q) : firstRow + TILE_Q;
+        const int keys = details.causal ? ::min(details.seqK, endRow) : details.seqK;
         return (keys + TILE_KV - 1) / TILE_KV;
     }
 
@@ -688,7 +701,7 @@ private:
     // ---- The copies: 128 threads copy 2048 consecutive bytes, 16 each, and then the next ones. The rows past the end of
     // the sequence are zeros
     #pragma nv_exec_check_disable
-    template <bool WHOLE, typename Machine>
+    template <typename Tile, bool WHOLE, typename Machine>
     FK_HOST_DEVICE_STATIC void copyPieces(Machine& machine, const uint32_t tile, const char* firstByte,
                                           [[maybe_unused]] const int rowsLeft) {
         #pragma unroll
@@ -700,21 +713,21 @@ private:
         }
     }
     #pragma nv_exec_check_disable
-    template <typename Machine, typename T>
+    template <typename Tile, typename Machine, typename T>
     FK_HOST_DEVICE_STATIC void copyTile(Machine& machine, const uint32_t tile, const T* plane, const int firstRow,
                                         const int rows) {
         const char* firstByte = reinterpret_cast<const char*>(plane + static_cast<size_t>(firstRow) * HEAD_DIM);
         if (firstRow + Tile::ROWS <= rows) {
-            copyPieces<true>(machine, tile, firstByte, Tile::ROWS);
+            copyPieces<Tile, true>(machine, tile, firstByte, Tile::ROWS);
         } else {
-            copyPieces<false>(machine, tile, firstByte, rows - firstRow);
+            copyPieces<Tile, false>(machine, tile, firstByte, rows - firstRow);
         }
     }
     FK_HOST_DEVICE_STATIC uint32_t tileOfK(const uint32_t shared, const int i) {
-        return shared + static_cast<uint32_t>(Tile::BYTES * (1 + 2 * (i % 2)));
+        return shared + static_cast<uint32_t>(QTile::BYTES + 2 * KVTile::BYTES * (i % 2));
     }
     FK_HOST_DEVICE_STATIC uint32_t tileOfV(const uint32_t shared, const int i) {
-        return tileOfK(shared, i) + static_cast<uint32_t>(Tile::BYTES);
+        return tileOfK(shared, i) + static_cast<uint32_t>(KVTile::BYTES);
     }
 
     // ---- The products of a tile, DEPTH elements after DEPTH elements
@@ -723,7 +736,7 @@ private:
     FK_HOST_DEVICE_STATIC void multiplyQK(const Product& qk, const uint32_t tensor, const uint32_t q, const uint32_t k) {
         #pragma unroll
         for (int j = 0; j < HEAD_DIM / DEPTH; ++j) {
-            static_cast<void>(TmemOperands{ tensor + SCORES, Tile::columns(q, j * 32), Tile::columns(k, j * 32), TILE_Q,
+            static_cast<void>(TmemOperands{ tensor + SCORES, QTile::columns(q, j * 32), KVTile::columns(k, j * 32), TILE_Q,
                                             TILE_KV, false, false, j > 0 } | qk);
         }
     }
@@ -733,7 +746,7 @@ private:
         constexpr int D = SEPARATE_SUM ? LAST_PRODUCT : OUTPUT;
         #pragma unroll
         for (int j = 0; j < TILE_KV / DEPTH; ++j) {
-            static_cast<void>(TmemOperands{ tensor + D, tensor + PROBABILITIES + j * 8, Tile::rows(v, j * DEPTH), TILE_Q,
+            static_cast<void>(TmemOperands{ tensor + D, tensor + PROBABILITIES + j * 8, KVTile::rows(v, j * DEPTH), TILE_Q,
                                             HEAD_DIM, true, true, j > 0 || (!SEPARATE_SUM && i > 0) } | pv);
         }
     }
@@ -909,14 +922,14 @@ public:
         const auto* k = kRead.params.data + static_cast<size_t>(plane) * details.seqK * HEAD_DIM;
         const auto* v = vRead.params.data + static_cast<size_t>(plane) * details.seqK * HEAD_DIM;
         const uint32_t shared = machine.sharedMemory();
-        const uint32_t phases = shared + 5 * Tile::BYTES;
+        const uint32_t phases = shared + PHASES_AT;
         const uint32_t tensorAt = phases + 8;
 
         if (warp == 0) machine.allocate(tensorAt, COLUMNS);
         if (thread == 0) machine.startPhases(phases);
-        copyTile(machine, shared, q, firstRow, details.seqQ);
-        copyTile(machine, tileOfK(shared, 0), k, 0, details.seqK);
-        copyTile(machine, tileOfV(shared, 0), v, 0, details.seqK);
+        copyTile<QTile>(machine, shared, q, firstRow, details.seqQ);
+        copyTile<KVTile>(machine, tileOfK(shared, 0), k, 0, details.seqK);
+        copyTile<KVTile>(machine, tileOfV(shared, 0), v, 0, details.seqK);
         machine.waitCopies();
         machine.fenceProxies();
         machine.barrier();
@@ -936,8 +949,8 @@ public:
             const int firstKey = i * TILE_KV;
             if (more) {
                 machine.fenceProxies();
-                copyTile(machine, tileOfK(shared, i + 1), k, firstKey + TILE_KV, details.seqK);
-                copyTile(machine, tileOfV(shared, i + 1), v, firstKey + TILE_KV, details.seqK);
+                copyTile<KVTile>(machine, tileOfK(shared, i + 1), k, firstKey + TILE_KV, details.seqK);
+                copyTile<KVTile>(machine, tileOfV(shared, i + 1), v, firstKey + TILE_KV, details.seqK);
             }
             const float oldMax = rowMax;
             if (firstKey + TILE_KV > details.seqK || (details.causal && firstKey + TILE_KV - 1 > firstRow)) {
@@ -977,12 +990,12 @@ public:
  * output with fewer than (HEAD_DIM / 2, seqQ, batchHeads) pairs, rows and planes, a block-sparse mask, a split workspace or
  * an empty sequence throw std::invalid_argument. */
 template <int HEAD_DIM, typename QIOp, typename KIOp, typename VIOp, typename Stages, typename Products,
-          typename Softmax, typename OutputIOp, int SCORE_COLUMNS>
+          typename Softmax, typename OutputIOp, int SCORE_COLUMNS, int TILE_KEYS>
 struct Executor<FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax,
-                                      OutputIOp, SCORE_COLUMNS>> {
+                                      OutputIOp, SCORE_COLUMNS, TILE_KEYS>> {
 private:
     using DPP = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax,
-                                      OutputIOp, SCORE_COLUMNS>;
+                                      OutputIOp, SCORE_COLUMNS, TILE_KEYS>;
     using SelfType = Executor<DPP>;
 public:
     FK_STATIC_STRUCT(Executor, SelfType)
@@ -1020,21 +1033,22 @@ public:
 };
 
 /* The short FlashAttentionTmemDPP: its executor calls the one of the full type of the IOps it receives. */
-template <int HEAD_DIM, int SCORE_COLUMNS>
-struct FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, void, void, void, void, void, void, void, SCORE_COLUMNS> {
+template <int HEAD_DIM, int SCORE_COLUMNS, int TILE_KEYS>
+struct FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, void, void, void, void, void, void, void, SCORE_COLUMNS,
+                             TILE_KEYS> {
 private:
     using SelfType = FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, void, void, void, void, void, void, void,
-                                           SCORE_COLUMNS>;
+                                           SCORE_COLUMNS, TILE_KEYS>;
 public:
     FK_STATIC_STRUCT(FlashAttentionTmemDPP, SelfType)
     static constexpr ParArch PAR_ARCH = ParArch::GPU_NVIDIA;
 };
-template <int HEAD_DIM, int SCORE_COLUMNS>
+template <int HEAD_DIM, int SCORE_COLUMNS, int TILE_KEYS>
 struct Executor<FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, void, void, void, void, void, void, void,
-                                      SCORE_COLUMNS>> {
+                                      SCORE_COLUMNS, TILE_KEYS>> {
 private:
     using SelfType = Executor<FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, void, void, void, void, void, void,
-                                                    void, SCORE_COLUMNS>>;
+                                                    void, SCORE_COLUMNS, TILE_KEYS>>;
 public:
     FK_STATIC_STRUCT(Executor, SelfType)
     FK_HOST_FUSE ParArch parArch() { return ParArch::GPU_NVIDIA; }
@@ -1044,7 +1058,7 @@ public:
                                           const QIOp& q, const KIOp& k, const VIOp& v, const Stages& stages,
                                           const Products& products, const Softmax& softmax, const OutputIOp& output) {
         Executor<FlashAttentionTmemDPP<ParArch::GPU_NVIDIA, HEAD_DIM, QIOp, KIOp, VIOp, Stages, Products, Softmax,
-                                       OutputIOp, SCORE_COLUMNS>>::executeOperations(
+                                       OutputIOp, SCORE_COLUMNS, TILE_KEYS>>::executeOperations(
             stream, details, q, k, v, stages, products, softmax, output);
     }
 };
