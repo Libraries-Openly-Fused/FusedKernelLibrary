@@ -119,6 +119,59 @@ public:
     }
 };
 
+// The read of a separate conversion of a quantised K or V cache, for TransformDPP: it gives the input of the stages of
+// FlashAttentionMmaDPP (TokenDequantStage), so the conversion before the attention and the one fused into it are the same
+// operation. One thread reads 8 values. A row of the read is one head, its tokens one after the other, because a token
+// alone has fewer threads than the narrowest block of TransformDPP:
+//   executeOperations<TransformDPP<>>(stream, makeTokenBytesRead<HEAD_DIM>(kBytes, batchHeads, seq),
+//                                     TokenDequantStage<T>::build({kScales, seq}), PerThreadWrite<ND::_2D, uint4>::build(
+//                                     {kBf16 as uint4, {seq * HEAD_DIM / 8, batchHeads}}));
+template <int HEAD_DIM>
+struct TokenBytesRead {
+    static_assert(HEAD_DIM % 8 == 0, "TokenBytesRead<HEAD_DIM>: HEAD_DIM must be a multiple of 8, the values of a thread");
+    static_assert(sizeof(ulonglong) == 8, "TokenBytesRead: a thread reads 8 bytes");
+private:
+    using SelfType = TokenBytesRead<HEAD_DIM>;
+    using Parent = ReadOperation<ulonglong, RawPtr<ND::_2D, ulonglong>, Tuple<uint64_t, Point, bool>, TF::DISABLED,
+                                 TokenBytesRead<HEAD_DIM>>;
+public:
+    FK_STATIC_STRUCT(TokenBytesRead, SelfType)
+    DECLARE_READ_PARENT
+
+    // the 8 bytes, the Point of their first value (x the column, y the token, z the head), inside the sequence
+    FK_HOST_DEVICE_STATIC OutputType exec(const Point thread, const ParamsType& data) {
+        constexpr int THREADS_PER_TOKEN = HEAD_DIM / 8;
+        return { static_cast<uint64_t>(*PtrAccessor<ND::_2D>::cr_point(thread, data)),
+                 Point{ (thread.x % THREADS_PER_TOKEN) * 8, thread.x / THREADS_PER_TOKEN, thread.y }, true };
+    }
+
+    FK_HOST_DEVICE_FUSE uint num_elems_x(const Point thread, const OperationDataType& opData) {
+        return opData.params.dims.width;
+    }
+    FK_HOST_DEVICE_FUSE uint num_elems_y(const Point thread, const OperationDataType& opData) {
+        return opData.params.dims.height;
+    }
+    FK_HOST_DEVICE_FUSE uint num_elems_z(const Point thread, const OperationDataType& opData) {
+        return 1;
+    }
+    FK_HOST_DEVICE_FUSE uint pitch(const Point thread, const OperationDataType& opData) {
+        return opData.params.dims.pitch;
+    }
+    FK_HOST_DEVICE_FUSE ActiveThreads getActiveThreads(const OperationDataType& opData) {
+        return { num_elems_x(Point{0,0,0}, opData), num_elems_y(Point{0,0,0}, opData), num_elems_z(Point{0,0,0}, opData) };
+    }
+};
+
+// data: (batchHeads, seq, HEAD_DIM) values of one byte, contiguous and aligned to 8 bytes
+template <int HEAD_DIM, typename T>
+inline auto makeTokenBytesRead(const T* data, const int batchHeads, const int seq) {
+    static_assert(sizeof(T) == 1, "makeTokenBytesRead: K and V have one byte per value");
+    const uint width = static_cast<uint>(seq) * (HEAD_DIM / 8);
+    return TokenBytesRead<HEAD_DIM>::build(RawPtr<ND::_2D, ulonglong>{
+        reinterpret_cast<ulonglong*>(const_cast<T*>(data)),
+        PtrDims<ND::_2D>(width, static_cast<uint>(batchHeads), width * static_cast<uint>(sizeof(ulonglong))) });
+}
+
 // ---- prologue builders ----------------------------------------------------
 // Wrap a raw (batch*heads, seq, head_dim) C-contiguous pointer as the
 // canonical attention Read IOp. Fuse extra preprocessing with .then(...).

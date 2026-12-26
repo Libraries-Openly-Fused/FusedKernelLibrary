@@ -55,6 +55,12 @@
 //   pack P           PackE4m3x4                         four probabilities as one word of 4 e4m3 (the A operand of P V)
 //   normalizer       InvSum.then(Mul<float>::build(scale of V))
 //
+// The same attention in fp16, on Q, K and V in fp16 (makeAttentionRead<__half>) and with an fp16 output. Three of the IOps
+// change, each for the one with the same types in bf16:
+//   products         MmaM16N8K16F16                     one mma.sync m16n8k16 on fp16 operands, DEPTH 16
+//   pack P           PackF16x2                          two probabilities as one fp16x2 word (the A operand of P V)
+//   output           Float2ToF16x2.then(PerThreadWrite<ND::_3D, uint>)
+//
 // The IOps of FlashAttentionDPP (SIMT, one warp per query row, natural base): AttentionInit; MulAccumulate (acc + a * b)
 // as both products; ScaleScore; AttnMax (attnMaxF); ExpDifference (attnExpF(a - b)) as the correction and the
 // probability; Add and Mul as the sum and the rescale; InvSum and Mul as the normalizer and the final; any write of
@@ -81,6 +87,7 @@
 
 #if defined(__NVCC__) || CLANG_HOST_DEVICE
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #if __has_include(<cuda_fp8.h>)
 #include <cuda_fp8.h>
 #endif
@@ -199,6 +206,34 @@ public:
         const float4 c = get<2>(input);
         float4 d;
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                     : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+                     : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
+                       "f"(c.x), "f"(c.y), "f"(c.z), "f"(c.w));
+        return d;
+#else
+        return get<2>(input);
+#endif
+    }
+};
+
+// The same product on fp16 operands, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32: Tuple<A, B, C> -> A B + C, with the
+// fragments and the fp32 accumulation of MmaM16N8K16Bf16
+struct MmaM16N8K16F16 {
+private:
+    using SelfType = MmaM16N8K16F16;
+public:
+    FK_STATIC_STRUCT(MmaM16N8K16F16, SelfType)
+    static constexpr int DEPTH = 16;
+    using Parent = UnaryOperation<Tuple<uint4, uint2, float4>, float4, MmaM16N8K16F16>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(__CUDA_ARCH__)
+        const uint4 a = get<0>(input);
+        const uint2 b = get<1>(input);
+        const float4 c = get<2>(input);
+        float4 d;
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
                      : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
                      : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
@@ -453,6 +488,23 @@ public:
     }
 };
 
+// Two floats as one fp16x2 word, rounded to nearest: Tuple<lo, hi> -> uint32_t (the probabilities as the A operand of an
+// fp16 P V)
+struct PackF16x2 {
+private:
+    using SelfType = PackF16x2;
+public:
+    FK_STATIC_STRUCT(PackF16x2, SelfType)
+    using Parent = UnaryOperation<Tuple<float, float>, uint32_t, PackF16x2>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        const __half2 h = __float22half2_rn(make_float2(get<0>(input), get<1>(input)));
+        uint32_t r;
+        memcpy(&r, &h, sizeof(r));
+        return r;
+    }
+};
+
 #if __has_include(<cuda_fp8.h>)
 // Four floats as one word of 4 e4m3, the first in the low byte, rounded to nearest and saturated to the finite values:
 // Tuple<float, float, float, float> -> uint32_t (the probabilities as the A operand of an FP8 P V)
@@ -492,6 +544,23 @@ public:
     }
 };
 
+// A pair of adjacent outputs as one fp16x2 word, rounded to nearest: float2 -> uint32_t (fused before a write of the words
+// of an fp16 output)
+struct Float2ToF16x2 {
+private:
+    using SelfType = Float2ToF16x2;
+public:
+    FK_STATIC_STRUCT(Float2ToF16x2, SelfType)
+    using Parent = UnaryOperation<float2, uint32_t, Float2ToF16x2>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        const __half2 h = __float22half2_rn(input);
+        uint32_t r;
+        memcpy(&r, &h, sizeof(r));
+        return r;
+    }
+};
+
 // An output to bf16, rounded to nearest: float -> ushort, the bits of the bf16 (fused before a write of the elements of a
 // bf16 output seen as ushort)
 struct FloatToBf16 {
@@ -506,6 +575,33 @@ public:
     }
 };
 
+#if __has_include(<cuda_fp8.h>)
+namespace attention_detail {
+// The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as f16x2: one conversion instruction for the pair,
+// exact (every e4m3 value is an f16). A cast of each value emits the same instruction and uses one of its two results. The
+// upper pair is named as the upper half of the register of the word, so it needs no shift. The instruction exists from
+// sm_89 on: for older GPUs, and on the host, <cuda_fp8.h> converts the pair without it.
+template <bool UPPER>
+FK_HOST_DEVICE_STATIC __half2 e4m3PairAsF16(const uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t r;
+    if constexpr (UPPER) {
+        asm("{ .reg .b16 l, h; mov.b32 {l, h}, %1; cvt.rn.f16x2.e4m3x2 %0, h; }" : "=r"(r) : "r"(word));
+    } else {
+        asm("{ .reg .b16 l, h; mov.b32 {l, h}, %1; cvt.rn.f16x2.e4m3x2 %0, l; }" : "=r"(r) : "r"(word));
+    }
+    __half2 pair;
+    memcpy(&pair, &r, sizeof(pair));
+    return pair;
+#else
+    __nv_fp8x2_e4m3 bytes;
+    bytes.__x = static_cast<__nv_fp8x2_storage_t>(UPPER ? word >> 16 : word);
+    return static_cast<__half2>(bytes);
+#endif
+}
+}  // namespace attention_detail
+#endif
+
 // The parameters of TokenDequantStage: one fp32 scale per token, laid out (batch * heads, seq)
 struct TokenDequantStageParams {
     const float* scales;
@@ -516,6 +612,17 @@ struct TokenDequantStageParams {
 // a token, the Point of the first one (x the column, y the token, z the plane), whether the token is inside the sequence>
 // -> the 8 values as bf16, in 4 bf16x2 words (uint4): float(byte as T) * the token's scale, rounded to nearest. A token
 // outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or __nv_fp8_e4m3.
+//
+// A stage with a VALUE PER TOKEN, here the scale. Read from GPU memory at the moment of the conversion, it makes every tile
+// wait for the memory. A stage can let FlashAttentionMmaDPP copy it ahead, together with the bytes, by declaring:
+//   TokenValue                   its type, trivially copyable, of 4, 8 or 16 bytes and aligned to its size
+//   tokenValueAt(token, params)  the address of the value of a token inside the sequence (y the token, z the plane), in GPU
+//                                memory. The DPP does not read it, it only copies the bytes to shared memory
+//   exec(input, value)           the stage with the value in place of the parameters, the same result as exec(input, params).
+//                                The value is a const TokenValue& to shared memory. A token outside the sequence gets a
+//                                value of zero bytes
+// A stage without TokenValue reads what it needs in exec(input, params), as TransformDPP uses this one. A stage fused with
+// .then(...) has no TokenValue: its result is right, but it reads the value at the moment of the conversion.
 template <typename T>
 struct TokenDequantStage {
 private:
@@ -524,27 +631,35 @@ public:
     FK_STATIC_STRUCT(TokenDequantStage, SelfType)
     using Parent = BinaryOperation<Tuple<uint64_t, Point, bool>, TokenDequantStageParams, uint4, TokenDequantStage<T>>;
     DECLARE_BINARY_PARENT
+    using TokenValue = float;
+    FK_HOST_DEVICE_STATIC const TokenValue* tokenValueAt(const Point token, const ParamsType& params) {
+        return params.scales + (long)token.z * params.seq + token.y;
+    }
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const ParamsType& params) {
-        const Point token = get<1>(input);
-        const float sc = get<2>(input) ? params.scales[(long)token.z * params.seq + token.y] : 0.f;
-        const uint64_t packed = get<0>(input);
+        return convert(get<0>(input), get<2>(input) ? *tokenValueAt(get<1>(input), params) : 0.f);
+    }
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const TokenValue& scale) {
+        return convert(get<0>(input), get<2>(input) ? scale : 0.f);
+    }
+private:
+    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float sc) {
         uint32_t words[4];
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            const int8_t b0 = static_cast<int8_t>((packed >> (16 * h)) & 0xFF);
-            const int8_t b1 = static_cast<int8_t>((packed >> (16 * h + 8)) & 0xFF);
             float lo, hi;
             if constexpr (std::is_same_v<T, int8_t>) {
+                const int8_t b0 = static_cast<int8_t>((packed >> (16 * h)) & 0xFF);
+                const int8_t b1 = static_cast<int8_t>((packed >> (16 * h + 8)) & 0xFF);
                 lo = static_cast<float>(b0) * sc;
                 hi = static_cast<float>(b1) * sc;
             } else {
 #if __has_include(<cuda_fp8.h>)
                 static_assert(std::is_same_v<T, __nv_fp8_e4m3>, "TokenDequantStage<T>: T is int8_t or __nv_fp8_e4m3");
-                __nv_fp8_e4m3 f0, f1;
-                f0.__x = static_cast<__nv_fp8_storage_t>(b0);
-                f1.__x = static_cast<__nv_fp8_storage_t>(b1);
-                lo = static_cast<float>(f0) * sc;
-                hi = static_cast<float>(f1) * sc;
+                const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
+                const float2 values = __half22float2(h % 2 == 0 ? attention_detail::e4m3PairAsF16<false>(word)
+                                                                : attention_detail::e4m3PairAsF16<true>(word));
+                lo = values.x * sc;
+                hi = values.y * sc;
 #else
                 static_assert(std::is_same_v<T, int8_t>, "TokenDequantStage<T>: T is int8_t (no <cuda_fp8.h>)");
 #endif

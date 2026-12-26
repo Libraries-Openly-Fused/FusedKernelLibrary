@@ -72,8 +72,9 @@
  * on the unsplit DPP, or a split without one).
  *
  * Schedules: COPY K and V stream with cp.async (16-byte cg copies, commit/wait groups, K double-buffered and V
- * single-buffered, the fa-5090 v5 schedule); COPY_THEN_STAGE copies the quantised bytes (half the global traffic) and
- * stages them in shared memory; REGISTERS prefetches the next tile through the read into registers (2 stages) and packs
+ * single-buffered, the fa-5090 v5 schedule); COPY_THEN_STAGE copies the quantised bytes (half the global traffic) two
+ * tiles ahead, with the values per token of the stages, and converts them one tile ahead, with one block barrier per
+ * tile; REGISTERS prefetches the next tile through the read into registers (2 stages) and packs
  * it to swizzled shared memory. Ladder: v1 mma.sync + FA-2 warp split + online softmax on fp32 registers; v2
  * XOR-swizzled shared memory (bank-conflict-free stores + ldmatrix); v3/v5 pipelining (cp.async groups or register
  * prefetch); v4 ldmatrix.x4 for K and V. */
@@ -276,6 +277,12 @@ __device__ __forceinline__ void cp_async_8(uint32_t dst, const void* src,
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
                  :: "r"(dst), "l"(src), "r"(srcSize));
 }
+// A value of BYTES bytes, 4, 8 or 16, through the L1 cache
+template <int BYTES>
+__device__ __forceinline__ void cp_async_value(uint32_t dst, const void* src, uint32_t srcBytes) {
+    static_assert(BYTES == 4 || BYTES == 8 || BYTES == 16, "cp.async copies 4, 8 or 16 bytes");
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" : : "r"(dst), "l"(src), "n"(BYTES), "r"(srcBytes));
+}
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;");
 }
@@ -352,6 +359,40 @@ struct DepthOfProducts : std::integral_constant<int, 16> {};
 template <typename Products>
 struct DepthOfProducts<Products, true> : std::integral_constant<int, ProductsCheck<Products>::DEPTH> {};
 
+// The value per token of a stage (TokenValue, see TokenDequantStage), BYTES 0 for a stage without one
+template <typename StageIOp, typename = void>
+struct TokenValueOf {
+    using type = void;
+    static constexpr int BYTES = 0;
+    static constexpr bool valid = true;
+};
+template <typename StageIOp>
+struct TokenValueOf<StageIOp, std::void_t<typename StageIOp::Operation::TokenValue>> {
+    using type = typename StageIOp::Operation::TokenValue;
+    static constexpr int BYTES = sizeof(type);
+    static constexpr bool valid = std::is_trivially_copyable_v<type> && (BYTES == 4 || BYTES == 8 || BYTES == 16) &&
+                                  alignof(type) >= sizeof(type);   // cp.async needs aligned addresses
+};
+
+// Whether a stage with a TokenValue has the two functions that go with it. The value must not convert to the parameters: a
+// missing exec(input, value) would call exec(input, params) with it
+template <typename StageIOp, typename = void>
+struct TokenValueCalls : std::bool_constant<TokenValueOf<StageIOp>::BYTES == 0> {};
+template <typename StageIOp>
+struct TokenValueCalls<StageIOp, std::void_t<
+    decltype(StageIOp::Operation::tokenValueAt(std::declval<const Point>(),
+                                               std::declval<const typename StageIOp::Operation::ParamsType&>())),
+    decltype(StageIOp::Operation::exec(std::declval<const typename StageIOp::Operation::InputType>(),
+                                       std::declval<const typename StageIOp::Operation::TokenValue&>()))>>
+    : std::bool_constant<
+          std::is_same_v<decltype(StageIOp::Operation::tokenValueAt(
+                             std::declval<const Point>(), std::declval<const typename StageIOp::Operation::ParamsType&>())),
+                         const typename StageIOp::Operation::TokenValue*> &&
+          std::is_same_v<decltype(StageIOp::Operation::exec(
+                             std::declval<const typename StageIOp::Operation::InputType>(),
+                             std::declval<const typename StageIOp::Operation::TokenValue&>())), uint4> &&
+          !std::is_convertible_v<typename StageIOp::Operation::TokenValue, typename StageIOp::Operation::ParamsType>> {};
+
 // The read and the stage of one operand, for its staging and the DEPTH of the products
 template <AttentionStaging STAGING, int DEPTH, typename ReadIOp, typename StageIOp>
 struct OperandCheck {
@@ -363,7 +404,9 @@ struct OperandCheck {
         STAGING == AttentionStaging::COPY ? std::is_same_v<StageIOp, NoStage> :
         STAGING == AttentionStaging::COPY_THEN_STAGE ? computeTakes<StageIOp, Tuple<uint64_t, Point, bool>, uint4> :
         computeTakes<StageIOp, Tuple<typename ReadOutput<ReadIOp>::type, typename ReadOutput<ReadIOp>::type>, uint32_t>;
-    static constexpr bool valid = read && staging && copied && stage;
+    static constexpr bool tokenValue = STAGING != AttentionStaging::COPY_THEN_STAGE || TokenValueOf<StageIOp>::valid;
+    static constexpr bool tokenCalls = STAGING != AttentionStaging::COPY_THEN_STAGE || TokenValueCalls<StageIOp>::value;
+    static constexpr bool valid = read && staging && copied && stage && tokenValue && tokenCalls;
 };
 
 // The shape of the execution: Tuples of the right sizes, Q_STAGING COPY or REGISTERS
@@ -473,6 +516,14 @@ struct OperandReport {
                   "FlashAttentionMmaDPP: the stage of an operand does not fit its staging: NoStage for COPY, "
                   "Tuple<uint64_t, Point, bool> -> uint4 for COPY_THEN_STAGE, Tuple<R, R> -> uint32_t for REGISTERS (R "
                   "the OutputType of the read)");
+    static_assert(!Check::read || !Check::staging || !Check::copied || !Check::stage || Check::tokenValue,
+                  "FlashAttentionMmaDPP: the TokenValue of a stage must be trivially copyable, have 4, 8 or 16 bytes and be "
+                  "aligned to its size");
+    static_assert(!Check::read || !Check::staging || !Check::copied || !Check::stage || !Check::tokenValue ||
+                  Check::tokenCalls,
+                  "FlashAttentionMmaDPP: a stage with a TokenValue must have tokenValueAt(Point, params) -> const "
+                  "TokenValue* and exec(input, const TokenValue&) -> uint4, and the TokenValue must not convert to the "
+                  "parameters of the stage");
     static constexpr bool reported = true;
 };
 
@@ -586,9 +637,33 @@ public:
     static constexpr int KV_BUF_B = BLOCK_KV * STRIDE_B;
     // COPY schedule uses K double + V single (3 buffers) — keeping smem
     // at 3 bufs is REQUIRED for 4 blocks/SM (ncu: smem limited occupancy to
-    // 3 blocks at 4 bufs). COPY_THEN_STAGE/REGISTERS use 4 (+byte staging).
+    // 3 blocks at 4 bufs). COPY_THEN_STAGE/REGISTERS use 4 (K and V double-
+    // buffered), and COPY_THEN_STAGE one more for the bytes of a K and a V tile.
     static constexpr int KV_BUFS = COPY_KV ? 3 : 4;
-    static constexpr int Q_STAGE_B = STAGE_KV ? 4 * (KV_BUF_B / 2) : 0;
+    static constexpr int Q_STAGE_B = STAGE_KV ? KV_BUF_B : 0;
+    // The values per token of the K and V stages (TokenValue, see TokenDequantStage): two buffers with those of a tile
+    template <size_t OPERAND>
+    static constexpr int VALUE_B =
+        attention_mma_detail::TokenValueOf<attention_mma_detail::ElementOf<OPERAND, Stages>>::BYTES;
+    static constexpr int K_VALUE_B = STAGE_KV ? VALUE_B<FlashAttentionMmaStages::K> : 0;
+    static constexpr int V_VALUE_B = STAGE_KV ? VALUE_B<FlashAttentionMmaStages::V> : 0;
+    static constexpr int TOKEN_VALUES_B = BLOCK_KV * (K_VALUE_B + V_VALUE_B);
+    // COPY_THEN_STAGE: whether the next tile is prepared before the QK^T products of a tile, with the K fragments row by row
+    // (sMmaStream BY_ROWS), or after them. The bits of the output are the same. Measured with e4m3 and int8 K and V, S 512
+    // to 8192, dense and causal, time after / time before:
+    //   HEAD_DIM 64, 128 rows: RTX 4090 1.00 to 1.02, RTX 5050 0.96 to 0.99. Before, and the V fragments row by row too: so
+    //     the kernel stays at 168 registers, with nvcc 13.4 on sm_87, sm_89, sm_103 and sm_120 (after them: 186 on sm_87)
+    //     and with nvcc 12.9 on sm_87 and sm_89. With nvcc 12.9 on sm_103 and sm_120 the number depends on the rest of the
+    //     translation unit: 167 or 168 in one, 191 in another (186 before this schedule). 168 is the most with which
+    //     three blocks of 128 threads fit on an SM: 3 x 128 x 168 <= 65,536. With one more a thread gets 176 and two blocks
+    //     fit: a form with 173 registers took 9 to 17 % longer on an RTX 4090 than the schedule before this one.
+    //     utest_flash_attention_quant_kv checks the number.
+    //   HEAD_DIM 128, 128 rows, dense: RTX 4090 0.99 to 1.01, RTX 5050 1.06 to 1.10. The registers of Q, the output and the
+    //     scores of a tile are 224 of the 255 of a thread, and the kernel spills some words (nvcc 13.4: 32 bytes per thread
+    //     on sm_89, 24 on sm_120).
+    //   HEAD_DIM 128, 64 rows, causal: RTX 4090 0.91 to 0.97, RTX 5050 0.95 to 1.01. After. Two blocks fit, by the shared
+    //     memory.
+    static constexpr bool CONVERT_FIRST = BLOCK_Q >= 128;
     // DEEP_Q_SMEM: BUILT AND MEASURED OFF. Streaming Q from resident smem
     // with the mkv-outer loop does eliminate qReg, but replays each Q
     // fragment for every K fragment (0.255 ms vs BQ64's 0.216 on d128
@@ -630,9 +705,9 @@ public:
         (DEEP_Q_SMEM || DUAL_Q_SMEM) ? BLOCK_Q * STRIDE_B : 0;
     static constexpr int Q_PHASE_B = BLOCK_Q * STRIDE_B;
     static constexpr int SMEM_BYTES =
-        (Q_PHASE_B > Q_RES_B + KV_BUFS * KV_BUF_B + Q_STAGE_B
+        (Q_PHASE_B > Q_RES_B + KV_BUFS * KV_BUF_B + Q_STAGE_B + 2 * TOKEN_VALUES_B
              ? Q_PHASE_B
-             : Q_RES_B + KV_BUFS * KV_BUF_B + Q_STAGE_B);
+             : Q_RES_B + KV_BUFS * KV_BUF_B + Q_STAGE_B + 2 * TOKEN_VALUES_B);
 
     // The arguments of the kernel of this DPP, launchDPP_Kernel<DPP, KernelArguments...> (for the shared-memory
     // attribute and the occupancy query)
@@ -733,23 +808,54 @@ public:
         #pragma unroll
         for (int g = 0; g < GROUPS; ++g) {
             const int idx = (g * THREADS + (int)threadIdx.x) * 8;
-            const int r = idx / HEAD_DIM;
-            const int c = idx % HEAD_DIM;
-            const int row = rowBase + r;
-            const bool ok = row < seqLen;
-            const int safeRow = ok ? row : (seqLen > 0 ? seqLen - 1 : 0);
+            // a row past the sequence copies 0 bytes (the zero fill), from the start of the plane, which is always a valid
+            // address: one address per copy and no second row (with it the kernel of HEAD_DIM 64 needs 190 registers on
+            // sm_89 instead of 168, see CONVERT_FIRST)
+            const bool inside = rowBase + idx / HEAD_DIM < seqLen;
             // unswizzled byte staging: 8B per thread-group
-            const uint32_t off = (uint32_t)idx;
-            cp_async_8(dstBase + off,
-                       srcPlane + (long)safeRow * HEAD_DIM + c, ok ? 8 : 0);
+            cp_async_8(dstBase + (uint32_t)idx, srcPlane + (inside ? (long)rowBase * HEAD_DIM + idx : 0L), inside ? 8 : 0);
+        }
+    }
+
+    /* The values per token of the K and V stages of a tile, to shared memory,
+       from the addresses that the stages give: one thread per value, the first
+       BLOCK_KV threads those of K, the next ones those of V. A token past the
+       sequence copies 0 bytes (the zero fill), from the address of the first
+       token of the plane. */
+    template <typename KStageIOp, typename VStageIOp>
+    FK_DEVICE_FUSE void cpasyncTokenValues(const uint32_t kDst, const KStageIOp& kStage, const uint32_t vDst,
+                                           const VStageIOp& vStage, const int rowBase, const int seqLen, const int bh) {
+        using namespace attention_mma_detail;
+        #pragma unroll
+        for (int t0 = 0; t0 < 2 * BLOCK_KV; t0 += THREADS) {
+            const int t = t0 + (int)threadIdx.x;
+            if (t < 2 * BLOCK_KV) {
+                const int r = t % BLOCK_KV;
+                const bool inside = rowBase + r < seqLen;
+                const Point token{ 0, inside ? rowBase + r : 0, bh };
+                if (t < BLOCK_KV) {
+                    if constexpr (K_VALUE_B > 0) {
+                        cp_async_value<K_VALUE_B>(kDst + r * K_VALUE_B,
+                                                  KStageIOp::Operation::tokenValueAt(token, kStage.params),
+                                                  inside ? K_VALUE_B : 0);
+                    }
+                } else {
+                    if constexpr (V_VALUE_B > 0) {
+                        cp_async_value<V_VALUE_B>(vDst + r * V_VALUE_B,
+                                                  VStageIOp::Operation::tokenValueAt(token, vStage.params),
+                                                  inside ? V_VALUE_B : 0);
+                    }
+                }
+            }
         }
     }
 
     /* smem bytes -> swizzled bf16 smem through the stage IOp: 8 staged bytes,
        the Point of their first element and whether their token is inside the
-       sequence -> 8 bf16 (16 bytes). */
+       sequence -> 8 bf16 (16 bytes). A stage with a value per token gets it from
+       shared memory (valuesOff, one per row of the tile). */
     template <int GROUPS, typename StageIOp>
-    FK_DEVICE_FUSE void stageTile(char* smemBytes, const uint32_t stageOff,
+    FK_DEVICE_FUSE void stageTile(char* smemBytes, const uint32_t stageOff, const uint32_t valuesOff,
                                   const uint32_t bf16Off, const StageIOp& stage,
                                   const int rowBase, const int seqLen, const int bh) {
         #pragma unroll
@@ -760,9 +866,15 @@ public:
             const int row = rowBase + r;
             const uint64_t packed =
                 *reinterpret_cast<const uint64_t*>(smemBytes + stageOff + idx);
-            *reinterpret_cast<uint4*>(
-                smemBytes + bf16Off + swz(idx * (uint32_t)sizeof(__nv_bfloat16))) =
-                make_tuple(packed, Point{ c, row, bh }, row < seqLen) | stage;
+            const auto input = make_tuple(packed, Point{ c, row, bh }, row < seqLen);
+            uint4& output = *reinterpret_cast<uint4*>(smemBytes + bf16Off + swz(idx * (uint32_t)sizeof(__nv_bfloat16)));
+            using Value = attention_mma_detail::TokenValueOf<StageIOp>;
+            if constexpr (Value::BYTES > 0) {
+                output = StageIOp::Operation::exec(
+                    input, reinterpret_cast<const typename Value::type*>(smemBytes + valuesOff)[r]);
+            } else {
+                output = input | stage;
+            }
         }
     }
 
@@ -1007,8 +1119,12 @@ public:
      * tile (kReg was 64 regs/thread live across the loop -> now 4). ncu
      * showed 154 regs/thread capped occupancy at 3 blocks/SM; this fusion
      * (+V below, +3 smem bufs) unlocks the 4th block.
-     * SPAN/tokOff: split-S processes the smem tile in KV_SPAN-token spans. */
-    template <int SPAN = BLOCK_KV, typename Product>
+     * SPAN/tokOff: split-S processes the smem tile in KV_SPAN-token spans.
+     * BY_ROWS: a warp barrier before every row of fragments. The compiler moves
+     * the ldmatrix of the whole tile before its first product wherever it can,
+     * and then the fragments are live together again; it moves none across the
+     * barrier. */
+    template <int SPAN = BLOCK_KV, bool BY_ROWS = false, typename Product>
     FK_DEVICE_FUSE void sMmaStream(const uint32_t (&qReg)[WARP_Q / MMA_M][HEAD_DIM / MMA_K][4],
                                    const uint32_t base, const uint32_t kThread,
                                    SPTileT<SPAN> (&sp)[WARP_Q / MMA_M], const Product& qk,
@@ -1016,6 +1132,7 @@ public:
         using namespace attention_mma_detail;
         #pragma unroll
         for (int mkv = 0; mkv < SPAN / MMA_N; ++mkv) {
+            if constexpr (BY_ROWS) __syncwarp();
             #pragma unroll
             for (int md = 0; md < HEAD_DIM / MMA_K; md += 2) {
                 // identical x4 pattern to loadKFrags: one mkv row, fragments
@@ -1238,8 +1355,8 @@ public:
     }
 
     /* Same fusion for P·V: stream V fragments (trans ldmatrix.x4) right
-     * before use. vReg was another 32-64 live regs. */
-    template <int SPAN = BLOCK_KV, typename Product>
+     * before use. vReg was another 32-64 live regs. BY_ROWS as in sMmaStream. */
+    template <int SPAN = BLOCK_KV, bool BY_ROWS = false, typename Product>
     FK_DEVICE_FUSE void pvMmaStream(const SPTileT<SPAN> (&sp)[WARP_Q / MMA_M],
                                     const uint32_t base, const uint32_t vThread,
                                     float (&oAcc)[WARP_Q / MMA_M][HEAD_DIM / MMA_N][4],
@@ -1247,6 +1364,7 @@ public:
         using namespace attention_mma_detail;
         #pragma unroll
         for (int mkv = 0; mkv < SPAN / MMA_K; ++mkv) {
+            if constexpr (BY_ROWS) __syncwarp();
             #pragma unroll
             for (int md = 0; md < HEAD_DIM / MMA_N; md += 2) {
                 uint32_t frag[4];
@@ -1714,84 +1832,85 @@ public:
                 }
             }
         } else if constexpr (KV_STAGING == AttentionStaging::COPY_THEN_STAGE) {
-            // ====== quantized cp.async schedule: stream RAW BYTES (2x less
-            // global traffic than bf16), stage smem->smem through the stage
-            // IOps. Same v5 staggering as the COPY schedule.
-            const int seqK = static_cast<int>(kRead.params.dims.height);
-            const auto* kPlane = kRead.params.data + (long)bh * seqK * HEAD_DIM;
-            const auto* vPlane = vRead.params.data + (long)bh * seqK * HEAD_DIM;
+            // ====== quantised K and V: the bytes are copied two tiles ahead and converted one tile ahead ======
+            // (half the global traffic of bf16). A thread converts exactly the bytes that it copied itself, so it only waits
+            // for its own copies: one block barrier per tile, at its end, for the converted tile and for the buffers that the
+            // products have read. Converted K and V have two buffers each, their bytes one. The values per token of the
+            // stages (TokenValue) are copied with the bytes, one copy per value, so other threads read them: they have two
+            // buffers, and their copies are waited for before that barrier.
+            const auto* kPlane = kRead.params.data + (long)bh * details.seqK * HEAD_DIM;
+            const auto* vPlane = vRead.params.data + (long)bh * details.seqK * HEAD_DIM;
             const auto& kStageOp = get<FlashAttentionMmaStages::K>(stages);
             const auto& vStageOp = get<FlashAttentionMmaStages::V>(stages);
 
-            const auto kBuf = [&](int i) { return (uint32_t)(i % 2) * KV_BUF_B; };
-            const uint32_t vBufOff = 2 * KV_BUF_B;
-            // byte staging area after the 4 bf16 buffers
-            const uint32_t stageBase = 4 * KV_BUF_B;
-            const auto kStage = [&](int i) {
-                return stageBase + (uint32_t)(i % 2) * (KV_BUF_B / 2); };
-            const uint32_t vStage = stageBase + 2 * (KV_BUF_B / 2);
+            const auto kBuf = [](const int i) { return (uint32_t)(i % 2) * KV_BUF_B; };
+            const auto vBuf = [](const int i) { return (uint32_t)(2 + i % 2) * KV_BUF_B; };
+            const uint32_t kBytes = 4 * KV_BUF_B, vBytes = kBytes + KV_BUF_B / 2;
 
-            // prefetch first in-range tile bytes
-            if (itBegin < itEnd && tileActive(itBegin * BLOCK_KV)) {
-                cpasyncQuantTile<KV_GROUPS>(smemBase + kStage(itBegin), kPlane,
-                                            itBegin * BLOCK_KV, details.seqK);
-            }
-            cp_async_commit();
+            const auto kValues = [](const int i) { return 5 * KV_BUF_B + (uint32_t)(i % 2) * TOKEN_VALUES_B; };
+            const auto vValues = [&](const int i) { return kValues(i) + BLOCK_KV * K_VALUE_B; };
 
-            for (int kv = itBegin; kv < itEnd; ++kv) {
-                const int offKV = kv * BLOCK_KV;
-                const bool act = tileActive(offKV);
-
-                __syncthreads();
-                if (act) {
-                    cpasyncQuantTile<KV_GROUPS>(smemBase + vStage, vPlane, offKV, details.seqK);
+            const auto copyBytes = [&](const int kv, const int i) {
+                cpasyncQuantTile<KV_GROUPS>(smemBase + kBytes, kPlane, kv * BLOCK_KV, details.seqK);
+                cpasyncQuantTile<KV_GROUPS>(smemBase + vBytes, vPlane, kv * BLOCK_KV, details.seqK);
+                if constexpr (TOKEN_VALUES_B > 0) {
+                    cpasyncTokenValues(smemBase + kValues(i), kStageOp, smemBase + vValues(i), vStageOp, kv * BLOCK_KV,
+                                       details.seqK, bh);
                 }
                 cp_async_commit();
+            };
+            const auto convert = [&](const int kv, const int i) {
+                cp_async_wait<0>();
+                stageTile<KV_GROUPS>(smemBytes, kBytes, kValues(i), kBuf(i), kStageOp, kv * BLOCK_KV,
+                                     details.seqK, bh);
+                stageTile<KV_GROUPS>(smemBytes, vBytes, vValues(i), vBuf(i), vStageOp, kv * BLOCK_KV,
+                                     details.seqK, bh);
+            };
 
-                cp_async_wait<1>();   // K bytes ready
+            const auto tileBarrier = [&]() {
+                if constexpr (TOKEN_VALUES_B > 0) cp_async_wait<0>();
                 __syncthreads();
-                // stage K smem->smem, then ldmatrix
-                if (act) {
-                    stageTile<KV_GROUPS>(smemBytes, kStage(kv), kBuf(kv), kStageOp, offKV, details.seqK, bh);
-                }
-                __syncthreads();
+            };
 
+            // The loop visits only the active tiles. i counts them: the buffers alternate with it.
+            const auto activeFrom = [&](int kv) {
+                while (kv < itEnd && !tileActive(kv * BLOCK_KV)) ++kv;
+                return kv;
+            };
+            int kv = activeFrom(itBegin), next = activeFrom(kv + 1);
+            if (kv < itEnd) {
+                copyBytes(kv, 0);
+                if constexpr (TOKEN_VALUES_B > 0) tileBarrier();
+                convert(kv, 0);
+            }
+            if (next < itEnd) copyBytes(next, 1);
+            tileBarrier();
+
+            for (int i = 0; kv < itEnd; ++i) {
+                const int offKV = kv * BLOCK_KV;
+                const int afterNext = activeFrom(next + 1);
+                // the next tile into the buffers of the tile before this one, and the bytes of the one after it
+                const auto prepare = [&]() {
+                    if (next < itEnd) convert(next, i + 1);
+                    if (afterNext < itEnd) copyBytes(afterNext, i + 2);
+                };
+                if constexpr (CONVERT_FIRST) prepare();
                 SPTile sp[WARP_Q / MMA_M];
                 startTile<BLOCK_KV>(sp, start);
-                if (act) {
-                    uint32_t kReg[BLOCK_KV / MMA_N][HEAD_DIM / MMA_K][2];
-                    loadKFrags(smemBase + kBuf(kv), kThread, kReg);
-                    sMma(qReg, kReg, sp, qk);
-                }
+                sMmaStream<BLOCK_KV, CONVERT_FIRST>(qReg, smemBase + kBuf(i), kThread, sp, qk);
+                if constexpr (!CONVERT_FIRST) prepare();
 
-                if (kv + 1 < itEnd && tileActive(offKV + BLOCK_KV)) {
-                    cpasyncQuantTile<KV_GROUPS>(smemBase + kStage(kv + 1), kPlane,
-                                                offKV + BLOCK_KV, details.seqK);
+                if (tileNeedsMask(offKV)) {
+                    softmaxTile<false>(sp, oAcc, rowMax, rowSum, details, softmax, offKV,
+                                       qBlockBase, warpId, laneId);
+                } else {
+                    softmaxTile<true>(sp, oAcc, rowMax, rowSum, details, softmax, offKV,
+                                      qBlockBase, warpId, laneId);
                 }
-                cp_async_commit();
-
-                if (act) {
-                    if (tileNeedsMask(offKV)) {
-                        softmaxTile<false>(sp, oAcc, rowMax, rowSum, details, softmax, offKV,
-                                           qBlockBase, warpId, laneId);
-                    } else {
-                        softmaxTile<true>(sp, oAcc, rowMax, rowSum, details, softmax, offKV,
-                                          qBlockBase, warpId, laneId);
-                    }
-                }
-
-                cp_async_wait<1>();   // V bytes ready
-                __syncthreads();
-                if (act) {
-                    stageTile<KV_GROUPS>(smemBytes, vStage, vBufOff, vStageOp, offKV, details.seqK, bh);
-                }
-                __syncthreads();
-
-                if (act) {
-                    uint32_t vReg[BLOCK_KV / MMA_K][HEAD_DIM / MMA_N][2];
-                    loadVFrags(smemBase + vBufOff, vThread, vReg);
-                    pvMma(sp, vReg, oAcc, pv);
-                }
+                pvMmaStream<BLOCK_KV, CONVERT_FIRST && HEAD_DIM <= 64>(sp, smemBase + vBuf(i), vThread, oAcc, pv);
+                kv = next;
+                next = afterNext;
+                tileBarrier();
             }
         } else {
             // ============== register-prefetch schedule (any read) ============
@@ -2062,7 +2181,16 @@ inline void checkRead(const ReadIOp& read, const int batchHeads, const int seq, 
  * BQ64 with 4 warps beat BQ128 at every length tried (512, 2048, 8192). Between
  * BKV64 and BKV128, over S 512 to 8192, BKV128 wins dense at D 64, dense at
  * S >= 2048 for D 128, and causal at S >= 4096; BKV64 wins elsewhere. HEAD_DIM
- * above 128 was not swept and takes BKV64. */
+ * above 128 was not swept and takes BKV64.
+ * COPY_THEN_STAGE (quantised K and V) has BKV32: K and V in two buffers each and their bytes leave room for two blocks per
+ * SM with HEAD_DIM 128, and BKV64 for one. BQ128 with HEAD_DIM 64. HEAD_DIM 128, measured with e4m3 and int8, S 512 to
+ * 8192: BQ128 converts each KV tile for twice the rows; dense calls with BQ64 take 1.10 to 1.13 of its time on an RTX 5050
+ * and 0.97 to 1.04 on an RTX 4090. Causal calls have half the blocks with BQ128, each with twice the work: 1.05 to 1.09 of
+ * the time of BQ64 on the RTX 4090, 0.90 to 1.02 on the RTX 5050. A dense call whose rows fill an odd number of blocks of
+ * 64 computes half a block of nothing with BQ128: 1 to 64 rows (a decode step) take 1.6 to 1.8 of the time of BQ64 on both
+ * GPUs, 129 to 192 rows 1.31 to 1.36 and 1.18, 2,112 rows 1.03 on the RTX 4090. So BQ128 for dense calls with an even
+ * number of blocks of 64 rows, and BQ64 for the others, for causal calls and with a block-sparse mask. Other HEAD_DIMs were
+ * not measured and keep BQ64. */
 struct FlashAttentionMmaTiles {
     int blockQ;
     int blockKV;
@@ -2097,8 +2225,11 @@ inline FlashAttentionMmaTiles flashAttentionMmaTiles(const int batchHeads, const
         }
         return { 64, 64, numWarps };
     } else {
-        (void)batchHeads; (void)seqQ; (void)causal; (void)sparse;
-        return { HEAD_DIM <= 64 ? 128 : 64, 32, numWarps };
+        (void)batchHeads;
+        const bool dense = !causal && sparse.mask == nullptr;
+        const bool full = (seqQ + 63) / 64 % 2 == 0;   // BQ128 has no more rows than BQ64
+        const bool wide = KV_STAGING == AttentionStaging::COPY_THEN_STAGE && HEAD_DIM == 128 && dense && full;
+        return { HEAD_DIM <= 64 || wide ? 128 : 64, 32, numWarps };
     }
 }
 
@@ -2114,7 +2245,11 @@ struct TilesType {
 template <int HEAD_DIM, AttentionStaging KV_STAGING, int DEPTH>
 constexpr auto automaticTiles() {
     if constexpr (KV_STAGING != AttentionStaging::COPY) {
-        return TypeList<TilesType<(HEAD_DIM <= 64 ? 128 : 64), 32, 4>>{};
+        if constexpr (KV_STAGING == AttentionStaging::COPY_THEN_STAGE && HEAD_DIM == 128) {
+            return TypeList<TilesType<128, 32, 4>, TilesType<64, 32, 4>>{};
+        } else {
+            return TypeList<TilesType<(HEAD_DIM <= 64 ? 128 : 64), 32, 4>>{};
+        }
     } else if constexpr (DEPTH == 32 && HEAD_DIM <= 128) {
         return TypeList<TilesType<64, 128, 4>, TilesType<64, 64, 4>>{};
     } else if constexpr (DEPTH == 32) {
