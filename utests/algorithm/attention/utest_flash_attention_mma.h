@@ -1128,6 +1128,79 @@ static void testPackE4m3x4() {
     failures += ok ? 0 : 1;
 }
 
+// ---- fp16: the same DPP with the product, the pack and the output of fp16 ------------------------------------------------
+
+// Random fp16-rounded inputs: the bits for the kernel, and the value as a double for the oracle
+struct F16Data {
+    std::vector<__half> bits;
+    std::vector<double> d;
+    F16Data(const size_t n, std::mt19937& rng) : bits(n), d(n) {
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        for (size_t i = 0; i < n; ++i) {
+            bits[i] = __float2half_rn(dist(rng));
+            d[i] = __half2float(bits[i]);
+        }
+    }
+};
+
+// The usual attention with both products in fp16, against the oracle: a float output with the tiles BQ x BKV, which must be
+// the ones that the short type chooses, and an fp16 output, which must have the bits of the float one rounded to fp16
+template <int HEAD_DIM, int BQ, int BKV>
+static void testMmaF16(const char* name, const int bh, const int seqQ, const int seqK, const bool causal, const double tol,
+                       const unsigned seed) {
+    std::mt19937 rng(seed);
+    const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
+    const F16Data hq(nQ, rng), hk(nK, rng), hv(nK, rng);
+    std::vector<double> dref;
+    cpuAttention(hq.d, hk.d, hv.d, dref, bh, seqQ, seqK, HEAD_DIM, 1.0 / std::sqrt((double)HEAD_DIM), causal);
+    const DeviceBuffer<__half> bq(hq.bits), bk(hk.bits), bv(hv.bits);
+    DeviceBuffer<float> o(nQ);
+    DeviceBuffer<__half> o16(nQ);
+    Stream stream;
+    const FlashAttentionMmaDetails details{bh, seqQ, seqK, causal};
+    const auto qRaw = makeAttentionRead<__half>(bq.ptr, bh, seqQ, HEAD_DIM);
+    const auto kRaw = makeAttentionRead<__half>(bk.ptr, bh, seqK, HEAD_DIM);
+    const auto vRaw = makeAttentionRead<__half>(bv.ptr, bh, seqK, HEAD_DIM);
+    const auto products = make_tuple(MmaM16N8K16F16::build(), MmaM16N8K16F16::build());
+    const float s2 = rsqrtf(static_cast<float>(HEAD_DIM)) * LOG2E;
+    const auto softmax = make_tuple(AttentionInit::build(), KeepScore::build(), MaskOutsideScore::build(), FMax::build(),
+                                    ScaledRowMax::build(s2), Exp2Difference::build(), MaxChanged::build(),
+                                    Exp2ScaledProbability::build(s2), Exp2ScaledEdgeProbability::build(s2),
+                                    Add<float, float, float, UnaryType>::build(), Mul<float, float, float, UnaryType>::build(),
+                                    PackF16x2::build(), InvSum::build(), Mul<float, float, float, UnaryType>::build());
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        stream, details, qRaw, kRaw, vRaw, noStages(), products, softmax, floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+    executeOperations<FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM>>(
+        stream, details, qRaw, kRaw, vRaw, noStages(), products, softmax,
+        Float2ToF16x2::build().then(PerThreadWrite<ND::_3D, uint>::build(RawPtr<ND::_3D, uint>{
+            reinterpret_cast<uint*>(o16.ptr), PtrDims<ND::_3D>(HEAD_DIM / 2, seqQ, bh, 1, HEAD_DIM * sizeof(__half))})));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+    report(std::string(name) + " vs double oracle", maxError(got, dref), tol);
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        name, stream, details, qRaw, kRaw, vRaw, noStages(), products, softmax, got);
+    const std::vector<__half> got16 = o16.download();
+    size_t different = 0;
+    for (size_t i = 0; i < nQ; ++i) {
+        const __half rounded = __float2half_rn(got[i]);
+        different += std::memcmp(&rounded, &got16[i], sizeof(__half)) != 0 ? 1 : 0;
+    }
+    std::cout << (different == 0 ? "ok   " : "FAIL ") << name << ": fp16 output, " << different << " of " << nQ
+              << " elements are not the float output rounded" << std::endl;
+    failures += different == 0 ? 0 : 1;
+}
+
+// The packs on the host: 1 and 0.5; a tie to even and the smallest subnormal; an overflow to infinity
+static void testPackF16x2() {
+    const uint32_t a = PackF16x2::exec(make_tuple(1.f, 0.5f)), b = PackF16x2::exec(make_tuple(1.00048828125f, 5.9604645e-8f));
+    const uint32_t c = Float2ToF16x2::exec(make_float2(-2.f, 65520.f));
+    const bool ok = a == 0x38003c00u && b == 0x00013c00u && c == 0x7c00c000u;
+    std::cout << (ok ? "ok   " : "FAIL ") << "PackF16x2, Float2ToF16x2: 0x" << std::hex << a << " 0x" << b << " 0x" << c
+              << std::dec << std::endl;
+    failures += ok ? 0 : 1;
+}
+
 // The tests above are templates and this one too, so that no FP8 kernel is instantiated when COMPILES is false
 template <bool COMPILES>
 static void testFp8Products() {
@@ -1202,6 +1275,16 @@ int launch() {
     testAutomaticTilesOfHeadDim<160>();
     testAutomaticTilesOfHeadDim<192>();
     testMmaShortThrows();
+    // fp16, by the operations alone. Measured on an RTX 4090 (sm_89) and an RTX 5050 (sm_120): the largest error over these six
+    // cases is 1.34e-4 (causal, d128). The bound keeps a margin of 3x, and the bf16 kernel would not pass it (1.21e-3 above)
+    constexpr double TOL_F16 = 4e-4;
+    testMmaF16<64, 64, 64>("FA-MMA fp16 dense d64 b2 s256", 2, 256, 256, false, TOL_F16, 61);
+    testMmaF16<64, 64, 64>("FA-MMA fp16 causal d64 b2 s512", 2, 512, 512, true, TOL_F16, 62);
+    testMmaF16<64, 64, 64>("FA-MMA fp16 dense d64 ragged s67/s333", 2, 67, 333, false, TOL_F16, 63);
+    testMmaF16<128, 64, 64>("FA-MMA fp16 dense d128 b2 s256", 2, 256, 256, false, TOL_F16, 64);
+    testMmaF16<128, 64, 64>("FA-MMA fp16 causal d128 b2 s200", 2, 200, 200, true, TOL_F16, 65);
+    testMmaF16<128, 64, 64>("FA-MMA fp16 dense d128 ragged s70/s301", 2, 70, 301, false, TOL_F16, 66);
+    testPackF16x2();
     testPackE4m3x4();
     testFp8Products<fp8ProductCompiles()>();
     if (failures == 0) { return 0; }

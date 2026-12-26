@@ -55,6 +55,12 @@
 //   pack P           PackE4m3x4                         four probabilities as one word of 4 e4m3 (the A operand of P V)
 //   normalizer       InvSum.then(Mul<float>::build(scale of V))
 //
+// The same attention in fp16, on Q, K and V in fp16 (makeAttentionRead<__half>) and with an fp16 output. Three of the IOps
+// change, each for the one with the same types in bf16:
+//   products         MmaM16N8K16F16                     one mma.sync m16n8k16 on fp16 operands, DEPTH 16
+//   pack P           PackF16x2                          two probabilities as one fp16x2 word (the A operand of P V)
+//   output           Float2ToF16x2.then(PerThreadWrite<ND::_3D, uint>)
+//
 // The IOps of FlashAttentionDPP (SIMT, one warp per query row, natural base): AttentionInit; MulAccumulate (acc + a * b)
 // as both products; ScaleScore; AttnMax (attnMaxF); ExpDifference (attnExpF(a - b)) as the correction and the
 // probability; Add and Mul as the sum and the rescale; InvSum and Mul as the normalizer and the final; any write of
@@ -81,6 +87,7 @@
 
 #if defined(__NVCC__) || CLANG_HOST_DEVICE
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #if __has_include(<cuda_fp8.h>)
 #include <cuda_fp8.h>
 #endif
@@ -199,6 +206,34 @@ public:
         const float4 c = get<2>(input);
         float4 d;
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                     : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
+                     : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
+                       "f"(c.x), "f"(c.y), "f"(c.z), "f"(c.w));
+        return d;
+#else
+        return get<2>(input);
+#endif
+    }
+};
+
+// The same product on fp16 operands, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32: Tuple<A, B, C> -> A B + C, with the
+// fragments and the fp32 accumulation of MmaM16N8K16Bf16
+struct MmaM16N8K16F16 {
+private:
+    using SelfType = MmaM16N8K16F16;
+public:
+    FK_STATIC_STRUCT(MmaM16N8K16F16, SelfType)
+    static constexpr int DEPTH = 16;
+    using Parent = UnaryOperation<Tuple<uint4, uint2, float4>, float4, MmaM16N8K16F16>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(__CUDA_ARCH__)
+        const uint4 a = get<0>(input);
+        const uint2 b = get<1>(input);
+        const float4 c = get<2>(input);
+        float4 d;
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
                      : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w)
                      : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
@@ -453,6 +488,23 @@ public:
     }
 };
 
+// Two floats as one fp16x2 word, rounded to nearest: Tuple<lo, hi> -> uint32_t (the probabilities as the A operand of an
+// fp16 P V)
+struct PackF16x2 {
+private:
+    using SelfType = PackF16x2;
+public:
+    FK_STATIC_STRUCT(PackF16x2, SelfType)
+    using Parent = UnaryOperation<Tuple<float, float>, uint32_t, PackF16x2>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        const __half2 h = __float22half2_rn(make_float2(get<0>(input), get<1>(input)));
+        uint32_t r;
+        memcpy(&r, &h, sizeof(r));
+        return r;
+    }
+};
+
 #if __has_include(<cuda_fp8.h>)
 // Four floats as one word of 4 e4m3, the first in the low byte, rounded to nearest and saturated to the finite values:
 // Tuple<float, float, float, float> -> uint32_t (the probabilities as the A operand of an FP8 P V)
@@ -486,6 +538,23 @@ public:
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
         const __nv_bfloat162 h = __float22bfloat162_rn(input);
+        uint32_t r;
+        memcpy(&r, &h, sizeof(r));
+        return r;
+    }
+};
+
+// A pair of adjacent outputs as one fp16x2 word, rounded to nearest: float2 -> uint32_t (fused before a write of the words
+// of an fp16 output)
+struct Float2ToF16x2 {
+private:
+    using SelfType = Float2ToF16x2;
+public:
+    FK_STATIC_STRUCT(Float2ToF16x2, SelfType)
+    using Parent = UnaryOperation<float2, uint32_t, Float2ToF16x2>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        const __half2 h = __float22half2_rn(input);
         uint32_t r;
         memcpy(&r, &h, sizeof(r));
         return r;
