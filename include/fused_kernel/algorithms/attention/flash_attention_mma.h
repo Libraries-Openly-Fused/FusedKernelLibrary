@@ -374,6 +374,25 @@ struct TokenValueOf<StageIOp, std::void_t<typename StageIOp::Operation::TokenVal
                                   alignof(type) >= sizeof(type);   // cp.async needs aligned addresses
 };
 
+// Whether a stage with a TokenValue has the two functions that go with it. The value must not convert to the parameters: a
+// missing exec(input, value) would call exec(input, params) with it
+template <typename StageIOp, typename = void>
+struct TokenValueCalls : std::bool_constant<TokenValueOf<StageIOp>::BYTES == 0> {};
+template <typename StageIOp>
+struct TokenValueCalls<StageIOp, std::void_t<
+    decltype(StageIOp::Operation::tokenValueAt(std::declval<const Point>(),
+                                               std::declval<const typename StageIOp::Operation::ParamsType&>())),
+    decltype(StageIOp::Operation::exec(std::declval<const typename StageIOp::Operation::InputType>(),
+                                       std::declval<const typename StageIOp::Operation::TokenValue&>()))>>
+    : std::bool_constant<
+          std::is_same_v<decltype(StageIOp::Operation::tokenValueAt(
+                             std::declval<const Point>(), std::declval<const typename StageIOp::Operation::ParamsType&>())),
+                         const typename StageIOp::Operation::TokenValue*> &&
+          std::is_same_v<decltype(StageIOp::Operation::exec(
+                             std::declval<const typename StageIOp::Operation::InputType>(),
+                             std::declval<const typename StageIOp::Operation::TokenValue&>())), uint4> &&
+          !std::is_convertible_v<typename StageIOp::Operation::TokenValue, typename StageIOp::Operation::ParamsType>> {};
+
 // The read and the stage of one operand, for its staging and the DEPTH of the products
 template <AttentionStaging STAGING, int DEPTH, typename ReadIOp, typename StageIOp>
 struct OperandCheck {
@@ -386,7 +405,8 @@ struct OperandCheck {
         STAGING == AttentionStaging::COPY_THEN_STAGE ? computeTakes<StageIOp, Tuple<uint64_t, Point, bool>, uint4> :
         computeTakes<StageIOp, Tuple<typename ReadOutput<ReadIOp>::type, typename ReadOutput<ReadIOp>::type>, uint32_t>;
     static constexpr bool tokenValue = STAGING != AttentionStaging::COPY_THEN_STAGE || TokenValueOf<StageIOp>::valid;
-    static constexpr bool valid = read && staging && copied && stage && tokenValue;
+    static constexpr bool tokenCalls = STAGING != AttentionStaging::COPY_THEN_STAGE || TokenValueCalls<StageIOp>::value;
+    static constexpr bool valid = read && staging && copied && stage && tokenValue && tokenCalls;
 };
 
 // The shape of the execution: Tuples of the right sizes, Q_STAGING COPY or REGISTERS
@@ -499,6 +519,11 @@ struct OperandReport {
     static_assert(!Check::read || !Check::staging || !Check::copied || !Check::stage || Check::tokenValue,
                   "FlashAttentionMmaDPP: the TokenValue of a stage must be trivially copyable, have 4, 8 or 16 bytes and be "
                   "aligned to its size");
+    static_assert(!Check::read || !Check::staging || !Check::copied || !Check::stage || !Check::tokenValue ||
+                  Check::tokenCalls,
+                  "FlashAttentionMmaDPP: a stage with a TokenValue must have tokenValueAt(Point, params) -> const "
+                  "TokenValue* and exec(input, const TokenValue&) -> uint4, and the TokenValue must not convert to the "
+                  "parameters of the stage");
     static constexpr bool reported = true;
 };
 

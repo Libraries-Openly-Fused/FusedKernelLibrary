@@ -46,7 +46,9 @@ set(ATTENTION_CHECK_MESSAGE_30 "FlashAttentionMmaSplitKVDPP has no products of D
 set(ATTENTION_CHECK_MESSAGE_31 "MmaM16N8K32E4m3 needs sm_89 or newer")
 set(ATTENTION_CHECK_MESSAGE_32 "FlashAttentionMmaDPP: the TokenValue of a stage must be trivially copyable")
 set(ATTENTION_CHECK_MESSAGE_33 "FlashAttentionMmaDPP: the TokenValue of a stage must be trivially copyable")
-set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33)
+set(ATTENTION_CHECK_MESSAGE_34 "FlashAttentionMmaDPP: a stage with a TokenValue must have tokenValueAt")
+set(ATTENTION_CHECK_MESSAGE_35 "FlashAttentionMmaDPP: a stage with a TokenValue must have tokenValueAt")
+set(ATTENTION_CHECK_WRONG_EXECUTIONS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35)
 # The executions with FP8 products are compiled for sm_89, whatever the build is for (they never run): for an older GPU they
 # would have the error of 31 as well. 31 is compiled for sm_87 to get it.
 set(ATTENTION_CHECK_FP8_EXECUTIONS 24 25 26 27 28 29 30)

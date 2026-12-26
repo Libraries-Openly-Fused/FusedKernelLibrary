@@ -54,7 +54,9 @@
 //   FlashAttentionMmaDPP, the value per token of a stage
 //   32. a TokenValue of 12 bytes, which cp.async cannot copy
 //   33. a TokenValue of 8 bytes aligned to 4
-// Without a macro this file is the test of the correct executions. With FKL_ATTENTION_CHECK_WRONG=1 to 33 it holds only
+//   34. a tokenValueAt that gives the address of another type (the copy would take it, and copy other bytes)
+//   35. a TokenValue without exec(input, value)
+// Without a macro this file is the test of the correct executions. With FKL_ATTENTION_CHECK_WRONG=1 to 35 it holds only
 // the WRONG execution, which must not compile: CMakeLists.txt of this folder builds each one as a target that is not part
 // of "all", with a ctest test that passes only if the build fails with the message of the check and with no other error.
 #define __ONLY_CU__ // This file is only generated and compiled with nvcc, not with the host compiler
@@ -111,6 +113,35 @@ public:
         return fk::TokenDequantStage<int8_t>::exec(input, value.x);
     }
 };
+
+#if FKL_ATTENTION_CHECK_WRONG == 34 || FKL_ATTENTION_CHECK_WRONG == 35
+// A stage with a right TokenValue whose functions do not fit it
+struct WrongCallsStage {
+private:
+    using SelfType = WrongCallsStage;
+public:
+    FK_STATIC_STRUCT(WrongCallsStage, SelfType)
+    using Parent = fk::BinaryOperation<fk::Tuple<uint64_t, fk::Point, bool>, OwnValueParams<float>, uint4, WrongCallsStage>;
+    DECLARE_BINARY_PARENT
+    using TokenValue = float;
+#if FKL_ATTENTION_CHECK_WRONG == 34
+    FK_HOST_DEVICE_STATIC const double* tokenValueAt(const fk::Point token, const ParamsType& params) {
+        return reinterpret_cast<const double*>(params.values) + (long)token.z * params.seq + token.y;
+    }
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const TokenValue& value) {
+        return fk::TokenDequantStage<int8_t>::exec(input, value);
+    }
+#else
+    FK_HOST_DEVICE_STATIC const TokenValue* tokenValueAt(const fk::Point token, const ParamsType& params) {
+        return params.values + (long)token.z * params.seq + token.y;
+    }
+#endif
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const ParamsType& params) {
+        const fk::Point token = fk::get<1>(input);
+        return fk::TokenDequantStage<int8_t>::exec(input, params.values[(long)token.z * params.seq + token.y]);
+    }
+};
+#endif
 
 template <fk::AttentionStaging QS, typename Q, typename K, typename V, typename Stages, typename Products, typename Softmax,
           typename Output>
@@ -377,6 +408,12 @@ int launch() {
 #elif FKL_ATTENTION_CHECK_WRONG == 32 || FKL_ATTENTION_CHECK_WRONG == 33
     using WrongValue = std::conditional_t<FKL_ATTENTION_CHECK_WRONG == 32, float3, TwoFloats>;
     const auto stage = OwnValueStage<WrongValue>::build({ nullptr, CHECK_S });
+    fk::executeOperations<fk::FlashAttentionMmaDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, fk::AttentionStaging::COPY,
+                                                   fk::AttentionStaging::COPY_THEN_STAGE>>(
+        stream, fk::FlashAttentionMmaDetails{CHECK_BH, CHECK_S, CHECK_S, false}, raw, raw8, raw8,
+        fk::make_tuple(fk::NoStage{}, stage, stage), products, softmax, output);
+#elif FKL_ATTENTION_CHECK_WRONG == 34 || FKL_ATTENTION_CHECK_WRONG == 35
+    const auto stage = WrongCallsStage::build({ nullptr, CHECK_S });
     fk::executeOperations<fk::FlashAttentionMmaDPP<fk::ParArch::GPU_NVIDIA, CHECK_D, fk::AttentionStaging::COPY,
                                                    fk::AttentionStaging::COPY_THEN_STAGE>>(
         stream, fk::FlashAttentionMmaDetails{CHECK_BH, CHECK_S, CHECK_S, false}, raw, raw8, raw8,

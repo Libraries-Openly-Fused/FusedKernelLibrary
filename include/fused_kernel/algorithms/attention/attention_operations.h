@@ -552,7 +552,8 @@ struct TokenDequantStageParams {
 //   exec(input, value)           the stage with the value in place of the parameters, the same result as exec(input, params).
 //                                The value is a const TokenValue& to shared memory. A token outside the sequence gets a
 //                                value of zero bytes
-// A stage without TokenValue reads what it needs in exec(input, params), as TransformDPP uses this one.
+// A stage without TokenValue reads what it needs in exec(input, params), as TransformDPP uses this one. A stage fused with
+// .then(...) has no TokenValue: its result is right, but it reads the value at the moment of the conversion.
 template <typename T>
 struct TokenDequantStage {
 private:
