@@ -43,19 +43,24 @@
  *   the split workspace of FlashAttentionMmaSplitKVDPP.
  * - qRead, kRead, vRead: the reads of Q (batch * heads, seqQ, HEAD_DIM), K and V (batch * heads, seqK, HEAD_DIM), at
  *   Point{column, token, plane}.
- * - Q_STAGING and KV_STAGING (AttentionStaging): how Q, and K and V, reach shared memory as the bf16 operands:
- *     COPY             cp.async of the bytes of a plain read, PerThreadRead<ND::_3D, T> with a 2-byte T; no stage
+ * - Q_STAGING and KV_STAGING (AttentionStaging): how Q, and K and V, reach shared memory as the operands of the products:
+ *     COPY             cp.async of the bytes of a plain read, PerThreadRead<ND::_3D, T>, with a T as wide as the
+ *                      elements of the products (2 bytes with DEPTH 16, 1 byte with DEPTH 32); no stage
  *     COPY_THEN_STAGE  K and V only: cp.async of the bytes of a PerThreadRead<ND::_3D, T> with a 1-byte T (quantised
  *                      K and V), then the stage IOp from shared memory to shared memory, 8 values at a time
  *     REGISTERS        any complete read, through its exec, one tile ahead in registers; the stage IOp packs every pair
  *                      of read values to one bf16x2 word
+ *   The stages give bf16: products of DEPTH 32 take COPY for Q, K and V.
  * - stages: Tuple<Q stage, K stage, V stage>, NoStage for COPY (attention_operations.h: TokenDequantStage<int8_t> or
  *   <__nv_fp8_e4m3> for COPY_THEN_STAGE, PackBf16x2 for REGISTERS on float reads).
- * - products: Tuple<QK^T product, P V product>, each Tuple<A, B, C> -> A B + C on the m16n8k16 fragments of one thread
- *   (uint4, uint2, float4), such as MmaM16N8K16Bf16.
+ * - products: Tuple<QK^T product, P V product>, each Tuple<A, B, C> -> A B + C on the m16n8 fragments of one thread
+ *   (uint4, uint2, float4). Each operation declares DEPTH, the k of its fragments, and the DPP lays out the operands
+ *   for it: 16 for 2-byte elements (MmaM16N8K16Bf16), 32 for 1-byte elements (MmaM16N8K32E4m3: both products in FP8).
+ *   Both products have the same DEPTH. With DEPTH 32, HEAD_DIM is a multiple of 64.
  * - softmax: the online softmax, one IOp per step, in the order of FlashAttentionMmaSoftmax (init, score, score of a
  *   tile that crosses the shape, max, row max, correction, rescale needed, probability, probability of a tile that
- *   crosses the shape, sum, rescale, pack P, normalizer, final). An epilogue is fused after the final IOp.
+ *   crosses the shape, sum, rescale, pack P, normalizer, final). An epilogue is fused after the final IOp. The pack
+ *   takes DEPTH / 8 probabilities and gives one register of the A operand of P V.
  * - output: a write (or a conversion fused with a write) of float2, the pair of adjacent outputs (2 * x, 2 * x + 1) of
  *   row y of plane z at Point{x, y, z}, x < HEAD_DIM / 2: PerThreadWrite<ND::_3D, float2> of a float output, or
  *   Float2ToBf16x2.then(PerThreadWrite<ND::_3D, uint>) of a (batch * heads, seqQ, HEAD_DIM) bf16 output seen as
@@ -186,9 +191,10 @@ makeSlidingWindowBlockMask(const int batchHeads, const int seqQ, const int seqK,
     return m;
 }
 
-// How FlashAttentionMmaDPP brings Q (COPY or REGISTERS) and K and V (any) to shared memory as bf16 operands
+// How FlashAttentionMmaDPP brings Q (COPY or REGISTERS) and K and V (any) to shared memory as the operands of the products
 enum class AttentionStaging {
-    COPY,             // cp.async of the bytes of a PerThreadRead<ND::_3D, T>, 2-byte T; the stage is NoStage
+    COPY,             // cp.async of the bytes of a PerThreadRead<ND::_3D, T>, T of 32 / DEPTH bytes; the stage is
+                      // NoStage
     COPY_THEN_STAGE,  // cp.async of the bytes of a PerThreadRead<ND::_3D, T>, 1-byte T; then the stage IOp,
                       // Tuple<uint64_t, Point, bool> -> uint4, from shared memory to shared memory
     REGISTERS         // the read's exec into registers one tile ahead; then the stage IOp, Tuple<R, R> -> uint32_t
@@ -230,7 +236,7 @@ struct FlashAttentionMmaSoftmax {
         PROBABILITY_EDGE,  // Tuple<score, maximum> -> float: a probability of a tile that crosses the shape
         SUM,               // Tuple<float, float> -> float: the sums of the probabilities (with the lane exchanges)
         RESCALE,           // Tuple<value, correction> -> float: the output and the sum rescaled
-        PACK,              // Tuple<float, float> -> uint32_t: two probabilities as the A operand of P V
+        PACK,              // Tuple<float x DEPTH / 8> -> uint32_t: two or four probabilities as the A operand of P V
         NORMALIZER,        // float -> float: the factor of the outputs of a row, from its sum (once per row)
         FINAL,             // Tuple<output, factor> -> float: the normalised output (the epilogue fused after it)
         SIZE
@@ -248,6 +254,14 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t regs[4], uint32_t add
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                  : "=r"(regs[0]), "=r"(regs[1]), "=r"(regs[2]), "=r"(regs[3])
                  : "r"(addr));
+}
+
+// Four bytes of two registers: one hexadecimal digit of SELECTOR per byte, the lowest first (0-3 from a, 4-7 from b)
+template <uint32_t SELECTOR>
+__device__ __forceinline__ uint32_t selectBytes(const uint32_t a, const uint32_t b) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "n"(SELECTOR));
+    return r;
 }
 
 // 16-byte async copy; srcSize=0 zero-fills (tail/ragged guard).
@@ -309,17 +323,47 @@ struct ReadOutput<IOp, std::enable_if_t<chainIsCompleteRead<IOp>>> {
     using type = GetOutputType_t<IOp>;
 };
 
-// The read and the stage of one operand, for its staging
-template <AttentionStaging STAGING, typename ReadIOp, typename StageIOp>
+// The DEPTH that a product operation declares, the k of its fragments; 0 if it declares none
+template <typename IOp, typename = void>
+struct ProductDepth : std::integral_constant<int, 0> {};
+template <typename IOp>
+struct ProductDepth<IOp, std::void_t<decltype(IOp::Operation::DEPTH)>>
+    : std::integral_constant<int, IOp::Operation::DEPTH> {};
+
+// One product: the fragments that it takes and gives, and its DEPTH
+template <typename ProductIOp>
+struct ProductCheck {
+    static constexpr int DEPTH = ProductDepth<ProductIOp>::value;
+    static constexpr bool fragments = computeTakes<ProductIOp, Tuple<uint4, uint2, float4>, float4>;
+    static constexpr bool valid = fragments && (DEPTH == 16 || DEPTH == 32);
+};
+
+// Both products (Products a Tuple of two). DEPTH is 16 when they are not valid, for what is checked after them
+template <typename Products>
+struct ProductsCheck {
+    using QK = ProductCheck<ElementOf<FlashAttentionMmaProducts::QK, Products>>;
+    using PV = ProductCheck<ElementOf<FlashAttentionMmaProducts::PV, Products>>;
+    static constexpr bool valid = QK::valid && PV::valid && QK::DEPTH == PV::DEPTH;
+    static constexpr int DEPTH = valid ? QK::DEPTH : 16;
+};
+// The DEPTH of any type given as the products: the short FlashAttentionMmaDPP chooses its tiles before the check
+template <typename Products, bool = IsTupleOf<Products, FlashAttentionMmaProducts::SIZE>::value>
+struct DepthOfProducts : std::integral_constant<int, 16> {};
+template <typename Products>
+struct DepthOfProducts<Products, true> : std::integral_constant<int, ProductsCheck<Products>::DEPTH> {};
+
+// The read and the stage of one operand, for its staging and the DEPTH of the products
+template <AttentionStaging STAGING, int DEPTH, typename ReadIOp, typename StageIOp>
 struct OperandCheck {
     static constexpr bool read = chainIsCompleteRead<ReadIOp>;
+    static constexpr bool staging = STAGING == AttentionStaging::COPY || DEPTH == 16;
     static constexpr bool copied = STAGING == AttentionStaging::REGISTERS ||
-        CopiedBytes<ReadIOp>::value == (STAGING == AttentionStaging::COPY ? 2 : 1);
+        CopiedBytes<ReadIOp>::value == (STAGING == AttentionStaging::COPY && DEPTH == 16 ? 2 : 1);
     static constexpr bool stage =
         STAGING == AttentionStaging::COPY ? std::is_same_v<StageIOp, NoStage> :
         STAGING == AttentionStaging::COPY_THEN_STAGE ? computeTakes<StageIOp, Tuple<uint64_t, Point, bool>, uint4> :
         computeTakes<StageIOp, Tuple<typename ReadOutput<ReadIOp>::type, typename ReadOutput<ReadIOp>::type>, uint32_t>;
-    static constexpr bool valid = read && copied && stage;
+    static constexpr bool valid = read && staging && copied && stage;
 };
 
 // The shape of the execution: Tuples of the right sizes, Q_STAGING COPY or REGISTERS
@@ -336,15 +380,13 @@ template <typename OutputIOp>
 struct OutputTakes<OutputIOp, true>
     : std::bool_constant<std::is_same_v<typename OutputIOp::Operation::InputType, float2>> {};
 
-template <typename Products, typename Softmax, typename OutputIOp>
+template <int DEPTH, typename Softmax, typename OutputIOp>
 struct ComputeCheck {
     using S = FlashAttentionMmaSoftmax;
     using F2 = Tuple<float, float>;
+    using Packed = std::conditional_t<DEPTH == 32, Tuple<float, float, float, float>, F2>;
     template <size_t I>
     using Sm = ElementOf<I, Softmax>;
-    static constexpr bool products =
-        computeTakes<ElementOf<FlashAttentionMmaProducts::QK, Products>, Tuple<uint4, uint2, float4>, float4> &&
-        computeTakes<ElementOf<FlashAttentionMmaProducts::PV, Products>, Tuple<uint4, uint2, float4>, float4>;
     static constexpr bool init = computeTakes<Sm<S::INIT>, NullType, Tuple<float, float, float, float>>;
     static constexpr bool scores = computeTakes<Sm<S::SCORE>, Tuple<float, int, int>, float> &&
                                    computeTakes<Sm<S::SCORE_EDGE>, Tuple<float, int, int, bool>, float>;
@@ -354,10 +396,10 @@ struct ComputeCheck {
                                   computeTakes<Sm<S::PROBABILITY>, F2, float> &&
                                   computeTakes<Sm<S::PROBABILITY_EDGE>, F2, float> &&
                                   computeTakes<Sm<S::SUM>, F2, float> && computeTakes<Sm<S::RESCALE>, F2, float> &&
-                                  computeTakes<Sm<S::PACK>, F2, uint32_t> &&
+                                  computeTakes<Sm<S::PACK>, Packed, uint32_t> &&
                                   computeTakes<Sm<S::NORMALIZER>, float, float> && computeTakes<Sm<S::FINAL>, F2, float>;
     static constexpr bool output = OutputTakes<OutputIOp>::value;
-    static constexpr bool valid = products && init && scores && steps && output;
+    static constexpr bool valid = init && scores && steps && output;
 };
 
 template <AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename QIOp, typename KIOp, typename VIOp,
@@ -369,11 +411,13 @@ struct IOpsCheck {
 template <AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename QIOp, typename KIOp, typename VIOp,
           typename Stages, typename Products, typename Softmax, typename OutputIOp>
 struct IOpsCheck<Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp, true> {
-    using Q = OperandCheck<Q_STAGING, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>>;
-    using K = OperandCheck<KV_STAGING, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>>;
-    using V = OperandCheck<KV_STAGING, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>>;
-    using Compute = ComputeCheck<Products, Softmax, OutputIOp>;
-    static constexpr bool valid = Q::valid && K::valid && V::valid && Compute::valid;
+    using Both = ProductsCheck<Products>;
+    static constexpr int DEPTH = Both::DEPTH;
+    using Q = OperandCheck<Q_STAGING, DEPTH, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>>;
+    using K = OperandCheck<KV_STAGING, DEPTH, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>>;
+    using V = OperandCheck<KV_STAGING, DEPTH, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>>;
+    using Compute = ComputeCheck<DEPTH, Softmax, OutputIOp>;
+    static constexpr bool valid = Both::valid && Q::valid && K::valid && V::valid && Compute::valid;
 };
 
 template <AttentionStaging Q_STAGING, typename Stages, typename Products, typename Softmax,
@@ -394,27 +438,47 @@ struct ShapeReport<Q_STAGING, Stages, Products, Softmax, true> {
     static constexpr bool reported = true;
 };
 
+// One instance per product: the compiler names it when a static_assert fails
+template <typename ProductIOp>
+struct ProductReport {
+    using Check = ProductCheck<ProductIOp>;
+    static_assert(Check::fragments,
+                  "FlashAttentionMmaDPP: a product IOp must take Tuple<uint4, uint2, float4> (the A, B and C fragments "
+                  "of mma.m16n8k16 or mma.m16n8k32) and give float4");
+    static_assert(!Check::fragments || Check::valid,
+                  "FlashAttentionMmaDPP: a product operation must declare the k of its fragments, as "
+                  "static constexpr int DEPTH = 16 or 32");
+    static constexpr bool reported = true;
+};
+template <typename QKProductIOp, typename PVProductIOp>
+struct ProductsReport {
+    static_assert(!ProductCheck<QKProductIOp>::valid || !ProductCheck<PVProductIOp>::valid ||
+                  ProductCheck<QKProductIOp>::DEPTH == ProductCheck<PVProductIOp>::DEPTH,
+                  "FlashAttentionMmaDPP: the QK^T product and the P V product must have the same DEPTH");
+    static constexpr bool reported = true;
+};
+
 // One instance per operand: the compiler names its read and its stage when a static_assert fails
-template <AttentionStaging STAGING, typename ReadIOp, typename StageIOp>
+template <AttentionStaging STAGING, int DEPTH, typename ReadIOp, typename StageIOp>
 struct OperandReport {
-    using Check = OperandCheck<STAGING, ReadIOp, StageIOp>;
+    using Check = OperandCheck<STAGING, DEPTH, ReadIOp, StageIOp>;
     static_assert(Check::read, "FlashAttentionMmaDPP needs a complete Read or ReadBack IOp for Q, K and V");
-    static_assert(!Check::read || Check::copied,
-                  "FlashAttentionMmaDPP: a COPY staging copies the bytes of a PerThreadRead<ND::_3D, T> with a 2-byte T, "
-                  "and COPY_THEN_STAGE of one with a 1-byte T");
-    static_assert(!Check::read || !Check::copied || Check::stage,
+    static_assert(!Check::read || Check::staging,
+                  "FlashAttentionMmaDPP: with products of DEPTH 32, Q_STAGING and KV_STAGING are COPY (the stages give "
+                  "bf16)");
+    static_assert(!Check::read || !Check::staging || Check::copied,
+                  "FlashAttentionMmaDPP: a COPY staging copies the bytes of a PerThreadRead<ND::_3D, T> with a 2-byte T "
+                  "for products of DEPTH 16 and a 1-byte T for DEPTH 32, and COPY_THEN_STAGE of one with a 1-byte T");
+    static_assert(!Check::read || !Check::staging || !Check::copied || Check::stage,
                   "FlashAttentionMmaDPP: the stage of an operand does not fit its staging: NoStage for COPY, "
                   "Tuple<uint64_t, Point, bool> -> uint4 for COPY_THEN_STAGE, Tuple<R, R> -> uint32_t for REGISTERS (R "
                   "the OutputType of the read)");
     static constexpr bool reported = true;
 };
 
-template <typename Products, typename Softmax, typename OutputIOp>
+template <int DEPTH, typename Softmax, typename OutputIOp>
 struct ComputeReport {
-    using Check = ComputeCheck<Products, Softmax, OutputIOp>;
-    static_assert(Check::products,
-                  "FlashAttentionMmaDPP: a product IOp must take Tuple<uint4, uint2, float4> (the A, B and C fragments "
-                  "of mma.m16n8k16) and give float4");
+    using Check = ComputeCheck<DEPTH, Softmax, OutputIOp>;
     static_assert(Check::init,
                   "FlashAttentionMmaDPP: the INIT IOp must take NullType and give Tuple<float, float, float, float>");
     static_assert(Check::scores,
@@ -422,7 +486,8 @@ struct ComputeReport {
                   "int, bool>, and both give float");
     static_assert(Check::steps,
                   "FlashAttentionMmaDPP: a softmax step IOp must take Tuple<float, float> and give float (bool for "
-                  "RESCALE_NEEDED, uint32_t for PACK; NORMALIZER takes float)");
+                  "RESCALE_NEEDED; uint32_t for PACK, which takes four floats with products of DEPTH 32; NORMALIZER "
+                  "takes float)");
     static_assert(Check::output, "FlashAttentionMmaDPP needs a Write IOp of float2 (a pair of outputs) for the output");
     static constexpr bool reported = true;
 };
@@ -437,11 +502,20 @@ template <AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename QIOp
           typename Stages, typename Products, typename Softmax, typename OutputIOp>
 struct IOpsReport<Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp, true> {
     using Check = IOpsCheck<Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp>;
+    using QK = ElementOf<FlashAttentionMmaProducts::QK, Products>;
+    using PV = ElementOf<FlashAttentionMmaProducts::PV, Products>;
+    using QStage = ElementOf<FlashAttentionMmaStages::Q, Stages>;
+    using KStage = ElementOf<FlashAttentionMmaStages::K, Stages>;
+    using VStage = ElementOf<FlashAttentionMmaStages::V, Stages>;
+    // the products first: their DEPTH decides what the operands must be
     static constexpr bool reported =
-        !Check::Q::valid ? OperandReport<Q_STAGING, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>>::reported :
-        !Check::K::valid ? OperandReport<KV_STAGING, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>>::reported :
-        !Check::V::valid ? OperandReport<KV_STAGING, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>>::reported :
-        ComputeReport<Products, Softmax, OutputIOp>::reported;
+        !Check::Both::QK::valid ? ProductReport<QK>::reported :
+        !Check::Both::PV::valid ? ProductReport<PV>::reported :
+        !Check::Both::valid ? ProductsReport<QK, PV>::reported :
+        !Check::Q::valid ? OperandReport<Q_STAGING, Check::DEPTH, QIOp, QStage>::reported :
+        !Check::K::valid ? OperandReport<KV_STAGING, Check::DEPTH, KIOp, KStage>::reported :
+        !Check::V::valid ? OperandReport<KV_STAGING, Check::DEPTH, VIOp, VStage>::reported :
+        ComputeReport<Check::DEPTH, Softmax, OutputIOp>::reported;
 };
 
 // The IOps can be references (the arguments of the executors) or plain types
@@ -489,21 +563,28 @@ public:
     static constexpr int THREADS = NUM_WARPS * 32;
     static constexpr int WARP_Q = BLOCK_Q / NUM_WARPS;
     static_assert(WARP_Q % 16 == 0, "BLOCK_Q/NUM_WARPS must be a multiple of 16");
-    static constexpr int MMA_M = 16, MMA_N = 8, MMA_K = 16;
+    // The k of a fragment, the DEPTH of the products, is always 32 bytes: 16 elements of 2 bytes or 32 of 1 byte. So in
+    // bytes the copies, the swizzle and the ldmatrix addresses of Q and K are the same for both. P and V are not: see
+    // "DEPTH 32" at evenAndOddColumns.
+    static constexpr int MMA_M = 16, MMA_N = 8, MMA_K = attention_mma_detail::DepthOfProducts<Products>::value;
+    static constexpr size_t ELEMENT_B = 32 / MMA_K;
+    static constexpr int COPY_E = 16 / (int)ELEMENT_B;   // the elements of a 16-byte copy
+    static_assert(MMA_K == 16 || HEAD_DIM % 64 == 0, "HEAD_DIM must be a multiple of 64 with products of DEPTH 32");
+    static_assert(BLOCK_KV % MMA_K == 0, "BLOCK_KV must be a multiple of the DEPTH of the products");
 
     static constexpr bool COPY_KV = KV_STAGING == AttentionStaging::COPY;
     static constexpr bool STAGE_KV = KV_STAGING == AttentionStaging::COPY_THEN_STAGE;
 
-    static constexpr int STRIDE_B = HEAD_DIM * (int)sizeof(__nv_bfloat16);
-    static constexpr int Q_GROUPS = BLOCK_Q * HEAD_DIM / (THREADS * 8);
-    static constexpr int KV_GROUPS = BLOCK_KV * HEAD_DIM / (THREADS * 8);
-    static_assert(Q_GROUPS >= 1 && BLOCK_Q * HEAD_DIM % (THREADS * 8) == 0,
-                  "BLOCK_Q*HEAD_DIM must be a multiple of THREADS*8");
-    static_assert(KV_GROUPS >= 1 && BLOCK_KV * HEAD_DIM % (THREADS * 8) == 0,
-                  "BLOCK_KV*HEAD_DIM must be a multiple of THREADS*8");
+    static constexpr int STRIDE_B = HEAD_DIM * (int)ELEMENT_B;
+    static constexpr int Q_GROUPS = BLOCK_Q * HEAD_DIM / (THREADS * COPY_E);
+    static constexpr int KV_GROUPS = BLOCK_KV * HEAD_DIM / (THREADS * COPY_E);
+    static_assert(Q_GROUPS >= 1 && BLOCK_Q * HEAD_DIM % (THREADS * COPY_E) == 0,
+                  "BLOCK_Q*HEAD_DIM must be a multiple of THREADS*8 (THREADS*16 with products of DEPTH 32)");
+    static_assert(KV_GROUPS >= 1 && BLOCK_KV * HEAD_DIM % (THREADS * COPY_E) == 0,
+                  "BLOCK_KV*HEAD_DIM must be a multiple of THREADS*8 (THREADS*16 with products of DEPTH 32)");
 
     static constexpr int KV_BUF_B = BLOCK_KV * STRIDE_B;
-    // COPY schedule uses K double + V single (3 bf16 buffers) — keeping smem
+    // COPY schedule uses K double + V single (3 buffers) — keeping smem
     // at 3 bufs is REQUIRED for 4 blocks/SM (ncu: smem limited occupancy to
     // 3 blocks at 4 bufs). COPY_THEN_STAGE/REGISTERS use 4 (+byte staging).
     static constexpr int KV_BUFS = COPY_KV ? 3 : 4;
@@ -543,7 +624,7 @@ public:
 #define FK_FA_DUAL_Q 0
 #endif
     static constexpr bool DUAL_Q_SMEM =
-        FK_FA_DUAL_Q != 0 && COPY_KV && HEAD_DIM == 128 &&
+        FK_FA_DUAL_Q != 0 && MMA_K == 16 && COPY_KV && HEAD_DIM == 128 &&
         BLOCK_Q >= 128 && WARP_Q >= 32;
     static constexpr int Q_RES_B =
         (DEEP_Q_SMEM || DUAL_Q_SMEM) ? BLOCK_Q * STRIDE_B : 0;
@@ -557,6 +638,8 @@ public:
     // attribute and the occupancy query)
     using KernelArguments = TypeList<FlashAttentionMmaDetails, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp>;
 
+    // The XOR swizzle, one to one within every 8 rows: the offsets added after it are multiples of 8 rows. (With rows of 64
+    // bytes, HEAD_DIM 64 and DEPTH 32, it reaches bit 6, the lowest bit of the row.)
     FK_DEVICE_FUSE uint32_t swz(const uint32_t byteOff) {
         const uint32_t row = (byteOff / STRIDE_B) % 8;
         constexpr uint32_t div = (64 / STRIDE_B > 1 ? 64 / STRIDE_B : 1);
@@ -608,34 +691,34 @@ public:
                                     const T* srcPlane, const int rowBase,
                                     const int seqLen) {
         using namespace attention_mma_detail;
-        constexpr int ROWS = GROUPS * THREADS * 8 / HEAD_DIM;
+        constexpr int ROWS = GROUPS * THREADS * COPY_E / HEAD_DIM;
 #ifndef FK_CPASYNC_FAST
 #define FK_CPASYNC_FAST 1
 #endif
         if (FK_CPASYNC_FAST && rowBase + ROWS <= seqLen) {
             // FULL-TILE FAST PATH (the common case on interior tiles): no
             // per-group bounds predicate, no safeRow select — and the src
-            // address becomes base + compile-time stride (idx = g*THREADS*8
-            // + tid*8), which ptxas folds into the LDGSTS immediate. The
+            // address becomes base + compile-time stride (idx = g*THREADS*COPY_E
+            // + tid*COPY_E), which ptxas folds into the LDGSTS immediate. The
             // ragged path below costs ISETP+SEL+IMAD per group per tile in
             // the hot loop (SASS: ISETP was 1.3/HMMA vs FA's 0.19).
             const T* base = srcPlane + (long)rowBase * HEAD_DIM;
             #pragma unroll
             for (int g = 0; g < GROUPS; ++g) {
-                const int idx = (g * THREADS + (int)threadIdx.x) * 8;
-                cp_async_16(dstBase + swz(idx * (uint32_t)sizeof(__nv_bfloat16)),
+                const int idx = (g * THREADS + (int)threadIdx.x) * COPY_E;
+                cp_async_16(dstBase + swz(idx * (uint32_t)ELEMENT_B),
                             base + idx, 16);
             }
         } else {
             #pragma unroll
             for (int g = 0; g < GROUPS; ++g) {
-                const int idx = (g * THREADS + (int)threadIdx.x) * 8;
+                const int idx = (g * THREADS + (int)threadIdx.x) * COPY_E;
                 const int r = idx / HEAD_DIM;
                 const int c = idx % HEAD_DIM;
                 const int row = rowBase + r;
                 const bool ok = row < seqLen;
                 const int safeRow = ok ? row : (seqLen > 0 ? seqLen - 1 : 0);
-                cp_async_16(dstBase + swz(idx * (uint32_t)sizeof(__nv_bfloat16)),
+                cp_async_16(dstBase + swz(idx * (uint32_t)ELEMENT_B),
                             srcPlane + (long)safeRow * HEAD_DIM + c, ok ? 16 : 0);
             }
         }
@@ -690,11 +773,13 @@ public:
      * [8*mkv, 8*mkv+8) while s reads touch [16*mkv, 16*mkv+16) — the write
      * head never catches the read head (only mkv==0 overlaps, and there the
      * statement order consumes s[0..1] before overwriting them). Overlaying
-     * p on the first half of s saves BLOCK_KV/4 regs/thread (16 at BKV=64). */
+     * p on the first half of s saves BLOCK_KV/4 regs/thread (16 at BKV=64).
+     * With DEPTH 32, p is half as large (e4m3x4 words), and iterations mkv
+     * and mkv + 1 (mkv even) write p bytes [4*mkv, 4*mkv+8) after both reads. */
     template <int SPAN>
     union SPTileT {
         float    s[SPAN / MMA_N][4];   // QK^T scores / exp(s - m), fp32
-        uint32_t p[SPAN / MMA_K][4];   // packed bf16x2 P (first half of s)
+        uint32_t p[SPAN / MMA_K][4];   // packed P, bf16x2 or e4m3x4 (over the start of s)
     };
     using SPTile = SPTileT<BLOCK_KV>;
     // SPLIT-S: measured ineffective everywhere it was tried (d64: allocator
@@ -747,7 +832,7 @@ public:
             for (int md = 0; md < HEAD_DIM / MMA_K; md += 2) {
                 uint32_t addr = base + kThread;
                 addr += mkv * MMA_N * STRIDE_B;
-                addr ^= md * MMA_K * sizeof(__nv_bfloat16);
+                addr ^= md * MMA_K * ELEMENT_B;
                 ldmatrix_x4(&kReg[mkv][md][0], addr);
             }
         }
@@ -851,6 +936,7 @@ public:
             rowMax[mq][1] = mNew[1];
 
             float lNew[2] = { get<2>(start), get<2>(start) };
+            [[maybe_unused]] float previous[4];   // DEPTH 32: the probabilities of the score fragment before this one
             #pragma unroll
             for (int mkv = 0; mkv < SPAN / MMA_N; ++mkv) {
                 // Read scores BEFORE packing: iteration mkv packs into union
@@ -879,8 +965,20 @@ public:
                 // pointer): reads (.s) and writes (.p) share the same union
                 // lvalue base, so the compiler cannot reorder the pack store
                 // ahead of the score loads via type-based alias analysis.
-                sp[mq].p[mkv / 2][(mkv % 2) * 2]     = make_tuple(e[0], e[1]) | get<SM::PACK>(softmax);
-                sp[mq].p[mkv / 2][(mkv % 2) * 2 + 1] = make_tuple(e[2], e[3]) | get<SM::PACK>(softmax);
+                if constexpr (MMA_K == 16) {
+                    sp[mq].p[mkv / 2][(mkv % 2) * 2]     = make_tuple(e[0], e[1]) | get<SM::PACK>(softmax);
+                    sp[mq].p[mkv / 2][(mkv % 2) * 2 + 1] = make_tuple(e[2], e[3]) | get<SM::PACK>(softmax);
+                } else if (mkv % 2 == 0) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) previous[i] = e[i];
+                } else {
+                    // DEPTH 32: one register has two keys of this score fragment and two of the previous one (see
+                    // evenAndOddColumns), all of this lane
+                    sp[mq].p[mkv / 4][(mkv / 2 % 2) * 2] =
+                        make_tuple(previous[0], previous[1], e[0], e[1]) | get<SM::PACK>(softmax);
+                    sp[mq].p[mkv / 4][(mkv / 2 % 2) * 2 + 1] =
+                        make_tuple(previous[2], previous[3], e[2], e[3]) | get<SM::PACK>(softmax);
+                }
             }
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
@@ -1095,6 +1193,50 @@ public:
                     product(pv, sp[mq].p[mkv], vReg[mkv][md], oAcc[mq][md]);
     }
 
+    /* DEPTH 32: the order of the keys in P·V. The 32 keys of an A and a B
+       fragment can come in any order, if it is the same in both. Position
+       4t + r (t = laneId % 4, r = 0..3) takes the key 2t + r % 2 + 8 (r / 2),
+       and position 16 + 4t + r the key 16 further, because lane t already has
+       the scores of these keys: the columns 2t and 2t + 1 of two neighbouring
+       score fragments. So P needs no exchange between lanes. For V, an
+       ldmatrix.x4.trans on 16-bit elements gives register i of the lane the
+       keys 8i + 2t and 8i + 2t + 1, each with the columns 2g and 2g + 1
+       (g = laneId / 4) of a block of 16 columns. This function puts the four
+       values of the column 2g (even) and of the column 2g + 1 (odd) into the
+       registers of a B fragment each. It moves bytes and changes no value.
+       The column c of the output fragments md and md + 1 (md even) is then the
+       column 8 md + 2c and 8 md + 2c + 1 of the output, so a lane has both
+       values of its output pairs (writeOut). */
+    FK_DEVICE_FUSE void evenAndOddColumns(const uint32_t (&block)[4], uint32_t (&even)[2], uint32_t (&odd)[2]) {
+        using namespace attention_mma_detail;
+        even[0] = selectBytes<0x6420>(block[0], block[1]);
+        even[1] = selectBytes<0x6420>(block[2], block[3]);
+        odd[0] = selectBytes<0x7531>(block[0], block[1]);
+        odd[1] = selectBytes<0x7531>(block[2], block[3]);
+    }
+
+    // The products of one ldmatrix.x4.trans of V (frag), the output fragments md and md + 1 of every row block
+    template <int SPAN, typename Product>
+    FK_DEVICE_FUSE void pvProducts(const SPTileT<SPAN> (&sp)[WARP_Q / MMA_M], const uint32_t (&frag)[4],
+                                   float (&oAcc)[WARP_Q / MMA_M][HEAD_DIM / MMA_N][4], const Product& pv,
+                                   const int mkv, const int md) {
+        if constexpr (MMA_K == 16) {
+            #pragma unroll
+            for (int mq = 0; mq < WARP_Q / MMA_M; ++mq) {
+                product(pv, sp[mq].p[mkv], frag + 0, oAcc[mq][md]);
+                product(pv, sp[mq].p[mkv], frag + 2, oAcc[mq][md + 1]);
+            }
+        } else {
+            uint32_t even[2], odd[2];
+            evenAndOddColumns(frag, even, odd);
+            #pragma unroll
+            for (int mq = 0; mq < WARP_Q / MMA_M; ++mq) {
+                product(pv, sp[mq].p[mkv], even, oAcc[mq][md]);
+                product(pv, sp[mq].p[mkv], odd, oAcc[mq][md + 1]);
+            }
+        }
+    }
+
     /* Same fusion for P·V: stream V fragments (trans ldmatrix.x4) right
      * before use. vReg was another 32-64 live regs. */
     template <int SPAN = BLOCK_KV, typename Product>
@@ -1110,19 +1252,15 @@ public:
                 uint32_t frag[4];
                 uint32_t addr = base + vThread;
                 addr += (tokOff + mkv * MMA_K) * STRIDE_B;
-                addr ^= md * MMA_N * sizeof(__nv_bfloat16);
+                addr ^= md * MMA_N * ELEMENT_B;
                 ldmatrix_x4_trans(frag, addr);
-                #pragma unroll
-                for (int mq = 0; mq < WARP_Q / MMA_M; ++mq) {
-                    product(pv, sp[mq].p[mkv], frag + 0, oAcc[mq][md]);
-                    product(pv, sp[mq].p[mkv], frag + 2, oAcc[mq][md + 1]);
-                }
+                pvProducts<SPAN>(sp, frag, oAcc, pv, mkv, md);
             }
         }
     }
 
     /* Hoisted-address P·V (same trick as sMmaStreamH): vmd[md] =
-       (smemBase + vBufOff + vThread) ^ (md*MMA_N*2), precomputed once. */
+       (smemBase + vBufOff + vThread) ^ (md*MMA_N*ELEMENT_B), precomputed once. */
     template <int SPAN = BLOCK_KV, typename Product>
     FK_DEVICE_FUSE void pvMmaStreamH(const SPTileT<SPAN> (&sp)[WARP_Q / MMA_M],
                                      const uint32_t (&vmd)[HEAD_DIM / MMA_N],
@@ -1136,11 +1274,7 @@ public:
                 uint32_t frag[4];
                 ldmatrix_x4_trans(frag, vmd[md]
                                         + (tokOff + mkv * MMA_K) * STRIDE_B);
-                #pragma unroll
-                for (int mq = 0; mq < WARP_Q / MMA_M; ++mq) {
-                    product(pv, sp[mq].p[mkv], frag + 0, oAcc[mq][md]);
-                    product(pv, sp[mq].p[mkv], frag + 2, oAcc[mq][md + 1]);
-                }
+                pvProducts<SPAN>(sp, frag, oAcc, pv, mkv, md);
             }
         }
     }
@@ -1149,7 +1283,9 @@ public:
        once per row), every value with it through the FINAL IOp (the epilogue
        fused after it), then each pair of adjacent columns (2x, 2x + 1) of a
        row through the output IOp at Point{x, row, bh}. Lane (laneId%4) owns
-       columns {2t, 2t+1} of each MMA_N block; rows past seq_q are not written. */
+       columns {2t, 2t+1} of each MMA_N block; rows past seq_q are not written.
+       With DEPTH 32 it owns the columns {4t .. 4t+3} of each block of 16, the
+       even ones in fragment md and the odd ones in md + 1 (evenAndOddColumns). */
     template <typename OutputT>
     FK_DEVICE_FUSE void writeOut(const float (&oAcc)[WARP_Q / MMA_M][HEAD_DIM / MMA_N][4],
                                  const float (&rowSum)[WARP_Q / MMA_M][2],
@@ -1163,21 +1299,41 @@ public:
             const int rowB = rowA + 8;
             const float factorA = rowSum[mq][0] | get<SM::NORMALIZER>(softmax);
             const float factorB = rowSum[mq][1] | get<SM::NORMALIZER>(softmax);
-            #pragma unroll
-            for (int md = 0; md < HEAD_DIM / MMA_N; ++md) {
-                const int pair = md * (MMA_N / 2) + laneId % 4;
-                const float* r = oAcc[mq][md];
-                if (rowA < details.seqQ) {
-                    OutputT::Operation::exec(Point{ pair, rowA, bh },
-                                             make_float2(make_tuple(r[0], factorA) | finalOp,
-                                                         make_tuple(r[1], factorA) | finalOp),
-                                             output);
+            if constexpr (MMA_K == 16) {
+                #pragma unroll
+                for (int md = 0; md < HEAD_DIM / MMA_N; ++md) {
+                    const int pair = md * (MMA_N / 2) + laneId % 4;
+                    const float* r = oAcc[mq][md];
+                    if (rowA < details.seqQ) {
+                        OutputT::Operation::exec(Point{ pair, rowA, bh },
+                                                 make_float2(make_tuple(r[0], factorA) | finalOp,
+                                                             make_tuple(r[1], factorA) | finalOp),
+                                                 output);
+                    }
+                    if (rowB < details.seqQ) {
+                        OutputT::Operation::exec(Point{ pair, rowB, bh },
+                                                 make_float2(make_tuple(r[2], factorB) | finalOp,
+                                                             make_tuple(r[3], factorB) | finalOp),
+                                                 output);
+                    }
                 }
-                if (rowB < details.seqQ) {
-                    OutputT::Operation::exec(Point{ pair, rowB, bh },
-                                             make_float2(make_tuple(r[2], factorB) | finalOp,
-                                                         make_tuple(r[3], factorB) | finalOp),
-                                             output);
+            } else {
+                #pragma unroll
+                for (int md = 0; md < HEAD_DIM / MMA_N; md += 2) {
+                    const float* even = oAcc[mq][md];
+                    const float* odd = oAcc[mq][md + 1];
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int pair = md * (MMA_N / 2) + (laneId % 4) * 2 + e % 2;
+                        const int row = e < 2 ? rowA : rowB;
+                        const float factor = e < 2 ? factorA : factorB;
+                        if (row < details.seqQ) {
+                            OutputT::Operation::exec(Point{ pair, row, bh },
+                                                     make_float2(make_tuple(even[e], factor) | finalOp,
+                                                                 make_tuple(odd[e], factor) | finalOp),
+                                                     output);
+                        }
+                    }
                 }
             }
         }
@@ -1251,11 +1407,13 @@ public:
         const int qBlockBase = qBlockIdx * BLOCK_Q;
 
         const uint32_t qThread = swz(((warpId * WARP_Q + laneId % 16) * HEAD_DIM
-                                      + (laneId / 16) * 8) * sizeof(__nv_bfloat16));
+                                      + (laneId / 16) * COPY_E) * ELEMENT_B);
         const uint32_t kThread = swz(((laneId % 8) * HEAD_DIM
-                                      + (laneId / 8) * 8) * sizeof(__nv_bfloat16));
-        const uint32_t vThread = swz(((laneId % 16) * HEAD_DIM
-                                      + (laneId / 16) * 8) * sizeof(__nv_bfloat16));
+                                      + (laneId / 8) * COPY_E) * ELEMENT_B);
+        // an ldmatrix.x4 of V reads 16 keys x 32 bytes with DEPTH 16, and 32 keys x 16 bytes with DEPTH 32
+        const uint32_t vThread = MMA_K == 16 ? swz(((laneId % 16) * HEAD_DIM
+                                                    + (laneId / 16) * COPY_E) * ELEMENT_B)
+                                             : swz(laneId * HEAD_DIM * ELEMENT_B);
 
         // ---- Q -> smem -> registers (one-time) -----------------------------
         if constexpr (Q_STAGING == AttentionStaging::COPY) {
@@ -1279,7 +1437,7 @@ public:
                 for (int md = 0; md < HEAD_DIM / MMA_K; ++md) {
                     uint32_t addr = smemBase + qThread;
                     addr += mq * MMA_M * STRIDE_B;
-                    addr ^= md * MMA_K * sizeof(__nv_bfloat16);
+                    addr ^= md * MMA_K * ELEMENT_B;
                     ldmatrix_x4(qReg[mq][md], addr);
                 }
             }
@@ -1391,14 +1549,14 @@ public:
             if constexpr (HOIST_ADDR) {
                 #pragma unroll
                 for (int md = 0; md < HEAD_DIM / MMA_K; ++md) {
-                    const uint32_t x = md * MMA_K * (uint32_t)sizeof(__nv_bfloat16);
+                    const uint32_t x = md * MMA_K * (uint32_t)ELEMENT_B;
                     kmd[md] = (smemBase + kThread) ^ x;
                     if constexpr (DUAL_Q_SMEM) qmd[md] = (smemBase + qThread) ^ x;
                 }
                 #pragma unroll
                 for (int md = 0; md < HEAD_DIM / MMA_N; ++md) {
                     vmd[md] = (smemBase + vBufOff + vThread)
-                              ^ (md * MMA_N * (uint32_t)sizeof(__nv_bfloat16));
+                              ^ (md * MMA_N * (uint32_t)ELEMENT_B);
                 }
             } else if constexpr (DUAL_Q_SMEM) {
                 #pragma unroll
@@ -1774,7 +1932,7 @@ public:
    output IOp excepted (its exec<true>). blockIdx.z takes an equal chunk of each q-block's KV range and the kernel writes
    the UNNORMALIZED partials (oAcc, m, l) to the workspace of the details, sized
    flashAttentionMmaPartialFloats(batchHeads, seqQ, splits, HEAD_DIM): the NORMALIZER and FINAL IOps of the softmax are
-   not used. LOG2D is
+   not used. Products of DEPTH 32 (FP8) are not supported here: their partials would need another column order. LOG2D is
    the base of the partials' row maxima, which the softmax IOps decide (true for ScaledRowMax and Exp2Difference): the
    combine that merges the partials into the output is FlashAttentionSplitCombineDPP<ParArch::GPU_NVIDIA, OT, HEAD_DIM,
    LOG2D, EpilogueIOp> (CombineDPP<OT, EpilogueIOp>). For under-filled grids (bh * numQ well under one resident wave),
@@ -1796,6 +1954,8 @@ public:
     FK_STATIC_STRUCT(FlashAttentionMmaSplitKVDPP, SelfType)
     using MmaDPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, QIOp, KIOp, VIOp, Stages,
                                         Products, Softmax, NullType, BLOCK_Q, BLOCK_KV, NUM_WARPS>;
+    static_assert(MmaDPP::MMA_K == 16,
+                  "FlashAttentionMmaSplitKVDPP has no products of DEPTH 32 (FP8): only FlashAttentionMmaDPP has them");
     static constexpr ParArch PAR_ARCH = ParArch::GPU_NVIDIA;
     static constexpr int THREADS = MmaDPP::THREADS;
     static constexpr int SMEM_BYTES = MmaDPP::SMEM_BYTES;
@@ -1896,14 +2056,20 @@ inline void checkRead(const ReadIOp& read, const int batchHeads, const int seq, 
  * Block-sparse masks fix their own tile granularity: a tile is chosen only
  * when the mask granularity divides it (sliding-window masks at s8192 DO want
  * the BQ128 pick: 1.11x vs 1.01x). numWarps is returned as given, except for
- * the BQ128/BKV128 pick (8 warps). */
+ * the BQ128/BKV128 pick (8 warps).
+ * DEPTH is the one of the products. DEPTH 32 (FP8; COPY only) was swept on an
+ * RTX 5050 with e4m3 inputs, D 64 and 128, bh * S = 262144, dense and causal:
+ * BQ64 with 4 warps beat BQ128 at every length tried (512, 2048, 8192). Between
+ * BKV64 and BKV128, over S 512 to 8192, BKV128 wins dense at D 64, dense at
+ * S >= 2048 for D 128, and causal at S >= 4096; BKV64 wins elsewhere. HEAD_DIM
+ * above 128 was not swept and takes BKV64. */
 struct FlashAttentionMmaTiles {
     int blockQ;
     int blockKV;
     int numWarps;
 };
 
-template <int HEAD_DIM, AttentionStaging KV_STAGING>
+template <int HEAD_DIM, AttentionStaging KV_STAGING, int DEPTH = 16>
 inline FlashAttentionMmaTiles flashAttentionMmaTiles(const int batchHeads, const int seqQ, const bool causal,
                                                      const BlockSparsity& sparse = {}, const int numWarps = 4) {
     if constexpr (KV_STAGING == AttentionStaging::COPY) {
@@ -1911,7 +2077,10 @@ inline FlashAttentionMmaTiles flashAttentionMmaTiles(const int batchHeads, const
             return sparse.mask == nullptr ||
                    (sparse.maskBQ % bq == 0 && sparse.maskBKV % bkv == 0);
         };
-        if constexpr (HEAD_DIM <= 64) {
+        if constexpr (DEPTH == 32) {
+            const bool wantBKV128 = HEAD_DIM <= 128 && (causal ? seqQ >= 4096 : HEAD_DIM <= 64 || seqQ >= 2048);
+            return { 64, wantBKV128 && maskFits(64, 128) ? 128 : 64, numWarps };
+        } else if constexpr (HEAD_DIM <= 64) {
             const bool wantBQ128 =
                 causal ? (seqQ >= 8192 || (seqQ >= 4096 && batchHeads >= 64))
                        : ((long)batchHeads * seqQ >= 65536);
@@ -1941,11 +2110,15 @@ struct TilesType {
     static constexpr int NUM_WARPS = NW;
 };
 
-// All the tiles that flashAttentionMmaTiles<HEAD_DIM, KV_STAGING> can return (with 4 warps given), as types
-template <int HEAD_DIM, AttentionStaging KV_STAGING>
+// All the tiles that flashAttentionMmaTiles<HEAD_DIM, KV_STAGING, DEPTH> can return (with 4 warps given), as types
+template <int HEAD_DIM, AttentionStaging KV_STAGING, int DEPTH>
 constexpr auto automaticTiles() {
     if constexpr (KV_STAGING != AttentionStaging::COPY) {
         return TypeList<TilesType<(HEAD_DIM <= 64 ? 128 : 64), 32, 4>>{};
+    } else if constexpr (DEPTH == 32 && HEAD_DIM <= 128) {
+        return TypeList<TilesType<64, 128, 4>, TilesType<64, 64, 4>>{};
+    } else if constexpr (DEPTH == 32) {
+        return TypeList<TilesType<64, 64, 4>>{};
     } else if constexpr (HEAD_DIM <= 64) {
         return TypeList<TilesType<128, 64, 4>, TilesType<64, 128, 4>, TilesType<64, 64, 4>>{};
     } else if constexpr (HEAD_DIM == 128) {
@@ -1954,13 +2127,13 @@ constexpr auto automaticTiles() {
         return TypeList<TilesType<64, 64, 4>>{};
     }
 }
-template <int HEAD_DIM, AttentionStaging KV_STAGING>
-using AutomaticTiles = decltype(automaticTiles<HEAD_DIM, KV_STAGING>());
+template <int HEAD_DIM, AttentionStaging KV_STAGING, int DEPTH = 16>
+using AutomaticTiles = decltype(automaticTiles<HEAD_DIM, KV_STAGING, DEPTH>());
 } // namespace attention_mma_detail
 
 /* The short FlashAttentionMmaDPP, without IOp types: its executor chooses the tiles at run time. build_details makes the
- * choice, from the details and their block sparsity; the executor calls it, not the user. The tiles stay on the host:
- * they are not in FlashAttentionMmaDetails, which is a parameter of the kernel. */
+ * choice, from the details, their block sparsity and the DEPTH of the products; the executor calls it, not the user. The
+ * tiles stay on the host: they are not in FlashAttentionMmaDetails, which is a parameter of the kernel. */
 template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, int BLOCK_Q, int BLOCK_KV, int NUM_WARPS>
 struct FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void, void, void,
                             void, BLOCK_Q, BLOCK_KV, NUM_WARPS> {
@@ -1980,9 +2153,10 @@ public:
         FlashAttentionMmaDetails kernelDetails;
         FlashAttentionMmaTiles tiles;
     };
+    template <int DEPTH = 16>
     FK_HOST_STATIC Details build_details(const FlashAttentionMmaDetails& details) {
-        return { details, flashAttentionMmaTiles<HEAD_DIM, KV_STAGING>(details.batchHeads, details.seqQ, details.causal,
-                                                                       details.sparse) };
+        return { details, flashAttentionMmaTiles<HEAD_DIM, KV_STAGING, DEPTH>(details.batchHeads, details.seqQ,
+                                                                              details.causal, details.sparse) };
     }
 };
 
@@ -1990,7 +2164,8 @@ public:
  * 1 = no split (executeOperations<MmaDPP>),
  * more = executeOperations<FlashAttentionMmaSplitKVDPP<same arguments>> with
  * that many splits, then its CombineDPP. Always 1 with a block-sparse mask
- * (the sparse iteration trim already reshapes the range per q-block).
+ * (the sparse iteration trim already reshapes the range per q-block) and with
+ * products of DEPTH 32, which the split does not have.
  * SPLIT-KV FORWARD for under-saturated grids (ncu, d128 bh8 s2048: FA launches
  * 5.45 waves via splits while we ran 0.68 — SMs idle): when numQ*bh covers
  * < ~70% of one resident wave, split the KV range. THRESHOLD (measured per
@@ -2003,7 +2178,7 @@ public:
 template <typename MmaDPP>
 inline int flashAttentionMmaSplits(const int batchHeads, const int seqQ, const int seqK, const bool causal,
                                    const BlockSparsity& sparse = {}) {
-    if (sparse.mask != nullptr) {
+    if (sparse.mask != nullptr || MmaDPP::MMA_K == 32) {
         return 1;
     }
     static const int wave = [] {
@@ -2149,10 +2324,11 @@ public:
     FK_HOST_STATIC void executeOperations(Stream_<ParArch::GPU_NVIDIA>& stream, const FlashAttentionMmaDetails& details,
                                           const QIOp& q, const KIOp& k, const VIOp& v, const Stages& stages,
                                           const Products& products, const Softmax& softmax, const OutputIOp& output) {
-        const typename DPP::Details chosen = DPP::build_details(details);
+        constexpr int DEPTH = attention_mma_detail::DepthOfProducts<Products>::value;
+        const typename DPP::Details chosen = DPP::template build_details<DEPTH>(details);
         attention_mma_detail::executeChosen<HEAD_DIM, Q_STAGING, KV_STAGING>(
-            attention_mma_detail::AutomaticTiles<HEAD_DIM, KV_STAGING>{}, stream, chosen.kernelDetails, chosen.tiles, q, k,
-            v, stages, products, softmax, output);
+            attention_mma_detail::AutomaticTiles<HEAD_DIM, KV_STAGING, DEPTH>{}, stream, chosen.kernelDetails, chosen.tiles,
+            q, k, v, stages, products, softmax, output);
     }
 };
 
