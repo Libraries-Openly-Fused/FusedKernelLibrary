@@ -506,6 +506,33 @@ public:
     }
 };
 
+#if __has_include(<cuda_fp8.h>)
+namespace attention_detail {
+// The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as f16x2: one conversion instruction for the pair,
+// exact (every e4m3 value is an f16). A cast of each value emits the same instruction and uses one of its two results. The
+// upper pair is named as the upper half of the register of the word, so it needs no shift. The instruction exists from
+// sm_89 on: for older GPUs, and on the host, <cuda_fp8.h> converts the pair without it.
+template <bool UPPER>
+FK_HOST_DEVICE_STATIC __half2 e4m3PairAsF16(const uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t r;
+    if constexpr (UPPER) {
+        asm("{ .reg .b16 l, h; mov.b32 {l, h}, %1; cvt.rn.f16x2.e4m3x2 %0, h; }" : "=r"(r) : "r"(word));
+    } else {
+        asm("{ .reg .b16 l, h; mov.b32 {l, h}, %1; cvt.rn.f16x2.e4m3x2 %0, l; }" : "=r"(r) : "r"(word));
+    }
+    __half2 pair;
+    memcpy(&pair, &r, sizeof(pair));
+    return pair;
+#else
+    __nv_fp8x2_e4m3 bytes;
+    bytes.__x = static_cast<__nv_fp8x2_storage_t>(UPPER ? word >> 16 : word);
+    return static_cast<__half2>(bytes);
+#endif
+}
+}  // namespace attention_detail
+#endif
+
 // The parameters of TokenDequantStage: one fp32 scale per token, laid out (batch * heads, seq)
 struct TokenDequantStageParams {
     const float* scales;
@@ -531,20 +558,20 @@ public:
         uint32_t words[4];
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            const int8_t b0 = static_cast<int8_t>((packed >> (16 * h)) & 0xFF);
-            const int8_t b1 = static_cast<int8_t>((packed >> (16 * h + 8)) & 0xFF);
             float lo, hi;
             if constexpr (std::is_same_v<T, int8_t>) {
+                const int8_t b0 = static_cast<int8_t>((packed >> (16 * h)) & 0xFF);
+                const int8_t b1 = static_cast<int8_t>((packed >> (16 * h + 8)) & 0xFF);
                 lo = static_cast<float>(b0) * sc;
                 hi = static_cast<float>(b1) * sc;
             } else {
 #if __has_include(<cuda_fp8.h>)
                 static_assert(std::is_same_v<T, __nv_fp8_e4m3>, "TokenDequantStage<T>: T is int8_t or __nv_fp8_e4m3");
-                __nv_fp8_e4m3 f0, f1;
-                f0.__x = static_cast<__nv_fp8_storage_t>(b0);
-                f1.__x = static_cast<__nv_fp8_storage_t>(b1);
-                lo = static_cast<float>(f0) * sc;
-                hi = static_cast<float>(f1) * sc;
+                const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
+                const float2 values = __half22float2(h % 2 == 0 ? attention_detail::e4m3PairAsF16<false>(word)
+                                                                : attention_detail::e4m3PairAsF16<true>(word));
+                lo = values.x * sc;
+                hi = values.y * sc;
 #else
                 static_assert(std::is_same_v<T, int8_t>, "TokenDequantStage<T>: T is int8_t (no <cuda_fp8.h>)");
 #endif
