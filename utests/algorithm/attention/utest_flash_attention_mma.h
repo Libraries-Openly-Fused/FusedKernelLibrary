@@ -30,6 +30,7 @@
 #include <functional>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -48,7 +49,8 @@ using namespace fk;
  * the tolerance is a bound that a real indexing, masking or softmax bug exceeds by a wide margin (those give errors of
  * order 1e-1 to 1). The kernels need sm_80 or newer (ldmatrix, cp.async, bf16 mma): on an older device the test prints a
  * message and succeeds. The FP8 products (mma.sync m16n8k32 on e4m3) need sm_89 or newer: their tests are compiled only if
- * every architecture of the build has them, and otherwise the test prints that they were left out. */
+ * every architecture of the build has them, and otherwise the test prints that they were left out. The integer products
+ * (mma.sync m16n8k32 on int8 and u8) need sm_80, as the bf16 one. */
 
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -1230,6 +1232,218 @@ static void testFp8Products() {
     }
 }
 
+// ---- int8: both products on integer tensor cores (MmaM16N8K32S8S32, MmaM16N8K32U8S8F32) ----------------------------------
+
+// Values in int8 with one scale for all of them, the largest |x| at 127: the bytes for the kernel, and as doubles for the
+// oracle
+struct Int8Data {
+    std::vector<int8_t> bits;
+    std::vector<double> d;
+    float scale = 1.f;
+    explicit Int8Data(const std::vector<float>& x) : bits(x.size()), d(x.size()) {
+        float largest = 0.f;
+        for (const float e : x) largest = std::max(largest, std::abs(e));
+        scale = largest / 127.f;
+        for (size_t i = 0; i < x.size(); ++i) {
+            bits[i] = static_cast<int8_t>(std::nearbyint(x[i] / scale));
+            d[i] = static_cast<double>(bits[i]) * scale;
+        }
+    }
+};
+static auto int8Products() { return make_tuple(MmaM16N8K32S8S32::build(), MmaM16N8K32U8S8F32::build()); }
+
+// The same maximum for every row, whatever the scores are
+struct FixedRowMax {
+private:
+    using SelfType = FixedRowMax;
+public:
+    FK_STATIC_STRUCT(FixedRowMax, SelfType)
+    using Parent = BinaryOperation<Tuple<float, float>, float, float, FixedRowMax>;
+    DECLARE_BINARY_PARENT
+    FK_HOST_DEVICE_FUSE OutputType exec(const InputType, const ParamsType& maximum) { return maximum; }
+};
+
+/* The integers of both products, bit by bit. With a fixed maximum for all rows and no normaliser, every output is the
+ * integer sum_j round(255 p_ij) v_j with p_ij = 2^(s_ij * scale - maximum), and s_ij the integer q_i . k_j: the oracle
+ * computes it in integers. The bytes are random over the whole range, -128 too. gain is the standard deviation of the scaled
+ * scores: 1 gives many probabilities that are 0 in u8, 0.25 many above 127, which are negative if a product takes P for s8.
+ * ex2.approx has a relative error, so a 255 p closer than 1e-4 to a tie may be rounded either way: a row with n such keys
+ * may differ by n * 128. The test counts the other rows, which must be equal. */
+template <int HEAD_DIM, int BQ, int BKV>
+static void testMmaInt8Integers(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
+                                const double gain, const unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte(-128, 127);
+    const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
+    std::vector<int8_t> hq(nQ), hk(nK), hv(nK);
+    for (std::vector<int8_t>* x : { &hq, &hk, &hv }) {
+        for (int8_t& e : *x) e = static_cast<int8_t>(byte(rng));
+    }
+    const auto keys = [&](const int row) { return causal ? std::min(row + 1, seqK) : seqK; };
+    std::vector<int> scores((size_t)bh * seqQ * seqK, 0);
+    int largest = -(1 << 30);
+    for (int b = 0; b < bh; ++b) {
+        for (int i = 0; i < seqQ; ++i) {
+            for (int j = 0; j < keys(i); ++j) {
+                int s = 0;
+                for (int d = 0; d < HEAD_DIM; ++d) {
+                    s += hq[((size_t)b * seqQ + i) * HEAD_DIM + d] * hk[((size_t)b * seqK + j) * HEAD_DIM + d];
+                }
+                scores[((size_t)b * seqQ + i) * seqK + j] = s;
+                largest = std::max(largest, s);
+            }
+        }
+    }
+    // the standard deviation of a random byte is 73.9
+    const float scale = static_cast<float>(gain * LOG2E / (73.9 * 73.9 * std::sqrt((double)HEAD_DIM)));
+    const float maximum = static_cast<float>(largest) * scale;
+
+    const DeviceBuffer<int8_t> bq(hq), bk(hk), bv(hv);
+    DeviceBuffer<float> o(nQ);
+    const auto softmax = make_tuple(AttentionInit::build(), S32Score::build(), S32MaskOutsideScore::build(), FMax::build(),
+                                    FixedRowMax::build(maximum), NoCorrection::build(), NeverRescale::build(),
+                                    Exp2ScaledProbability::build(scale), Exp2ScaledEdgeProbability::build(scale),
+                                    Add<float, float, float, UnaryType>::build(), Mul<float, float, float, UnaryType>::build(),
+                                    PackU8x4::build(), UnitFactor::build(), Mul<float, float, float, UnaryType>::build());
+    Stream stream;
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        stream, FlashAttentionMmaDetails{bh, seqQ, seqK, causal}, makeAttentionRead<int8_t>(bq.ptr, bh, seqQ, HEAD_DIM),
+        makeAttentionRead<int8_t>(bk.ptr, bh, seqK, HEAD_DIM), makeAttentionRead<int8_t>(bv.ptr, bh, seqK, HEAD_DIM),
+        noStages(), int8Products(), softmax, floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+
+    size_t wrong = 0, equalRows = 0;
+    std::vector<int64_t> want(HEAD_DIM), size(HEAD_DIM);
+    for (size_t row = 0; row < (size_t)bh * seqQ; ++row) {
+        std::fill(want.begin(), want.end(), 0);
+        std::fill(size.begin(), size.end(), 0);
+        int ties = 0;
+        for (int j = 0; j < keys(static_cast<int>(row % seqQ)); ++j) {
+            const float x = std::fma(static_cast<float>(scores[row * seqK + j]), scale, -maximum);
+            const double p = 255.0 * std::exp2((double)x);
+            ties += std::abs(p - std::floor(p) - 0.5) < 1e-4 ? 1 : 0;
+            const int64_t u8 = static_cast<int64_t>(std::nearbyint(p));
+            const int8_t* v = hv.data() + ((row / seqQ) * seqK + j) * HEAD_DIM;
+            for (int d = 0; d < HEAD_DIM; ++d) {
+                want[d] += u8 * v[d];
+                size[d] += std::abs(u8 * v[d]);
+            }
+        }
+        for (int d = 0; d < HEAD_DIM; ++d) {
+            const float expected = static_cast<float>(want[d]), output = got[row * HEAD_DIM + d];
+            // the fp32 sums are exact as long as no partial sum can pass 2^24
+            wrong += (size[d] < (1 << 24) && std::abs(output - expected) <= 128.f * ties) ? 0 : 1;
+        }
+        equalRows += ties == 0 ? 1 : 0;
+    }
+    const bool ok = wrong == 0 && equalRows * 2 > (size_t)bh * seqQ;
+    std::cout << (ok ? "ok   " : "FAIL ") << name << ": " << wrong << " wrong integers of " << got.size() << ", " << equalRows
+              << " of " << (size_t)bh * seqQ << " rows compared bitwise" << std::endl;
+    failures += ok ? 0 : 1;
+}
+
+// The IOps of the usual attention in int8, for inputs with these scales
+static auto int8Softmax(const int headDim, const float scaleQ, const float scaleK, const float scaleV) {
+    // the scales of Q and K are in the scale of the softmax, the one of V and the 255 of PackU8x4 in the factor of a row
+    const float scale2 = rsqrtf(static_cast<float>(headDim)) * LOG2E * scaleQ * scaleK;
+    return make_tuple(AttentionInit::build(), S32Score::build(), S32MaskOutsideScore::build(), FMax::build(),
+                      ScaledRowMax::build(scale2), Exp2Difference::build(), MaxChanged::build(),
+                      Exp2ScaledProbability::build(scale2), Exp2ScaledEdgeProbability::build(scale2),
+                      Add<float, float, float, UnaryType>::build(), Mul<float, float, float, UnaryType>::build(),
+                      PackU8x4::build(), InvSum::build().then(Mul<float>::build(scaleV / 255.f)),
+                      Mul<float, float, float, UnaryType>::build());
+}
+
+/* The usual attention with both products in int8, Q, K and V in int8 with one scale each: random inputs, the full type of
+ * the tiles against the oracle of the dequantised values, and the short type, which must choose these tiles, bitwise equal
+ * to it. Rounding to u8 moves a probability by at most 1/510 of the largest one of its row, and most of these errors cancel.
+ * Computed on the CPU with the same IOps, the largest error of these cases is 1.5e-3 and the mean error is between 4.0e-5
+ * and 1.3e-4. */
+template <int HEAD_DIM, int BQ, int BKV>
+static void testMmaInt8(const std::string& name, const int bh, const int seqQ, const int seqK, const bool causal,
+                        const unsigned seed) {
+    std::mt19937 rng(seed);
+    const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
+    const Int8Data hq(Bf16Data(nQ, rng).f), hk(Bf16Data(nK, rng).f), hv(Bf16Data(nK, rng).f);
+    std::vector<double> dref;
+    cpuAttention(hq.d, hk.d, hv.d, dref, bh, seqQ, seqK, HEAD_DIM, 1.0 / std::sqrt((double)HEAD_DIM), causal);
+    const DeviceBuffer<int8_t> bq(hq.bits), bk(hk.bits), bv(hv.bits);
+    const FlashAttentionMmaDetails details{bh, seqQ, seqK, causal};
+    const auto q = makeAttentionRead<int8_t>(bq.ptr, bh, seqQ, HEAD_DIM);
+    const auto k = makeAttentionRead<int8_t>(bk.ptr, bh, seqK, HEAD_DIM);
+    const auto v = makeAttentionRead<int8_t>(bv.ptr, bh, seqK, HEAD_DIM);
+    const auto softmax = int8Softmax(HEAD_DIM, hq.scale, hk.scale, hv.scale);
+    DeviceBuffer<float> o(dref.size());
+    Stream stream;
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        stream, details, q, k, v, noStages(), int8Products(), softmax, floatPairWrite<HEAD_DIM>(o.ptr, bh, seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const std::vector<float> got = o.download();
+    double sum = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) sum += std::abs((double)got[i] - dref[i]);
+    report(name, maxError(got, dref), 4e-3);
+    report(name + ", mean error", sum / static_cast<double>(got.size()), 3e-4);
+    checkShortType<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, BQ, BKV, 4>(
+        name, stream, details, q, k, v, noStages(), int8Products(), softmax, got);
+}
+
+/* The limit of the format, as the comment of PackU8x4 gives it: one key with a high score, the others with score 0. Its v is
+ * 0 and theirs is 1, so the exact output is the weight of the others. In u8 each of them is round(255 e^-score). */
+static void testMmaInt8OneHighScore(const std::string& name, const int seqK, const float score) {
+    constexpr int HEAD_DIM = 64;
+    const int seqQ = 64;
+    std::vector<float> q((size_t)seqQ * HEAD_DIM, score / 8.f), k((size_t)seqK * HEAD_DIM, 0.f), v((size_t)seqK * HEAD_DIM, 1.f);
+    std::fill(k.begin(), k.begin() + HEAD_DIM, 1.f);
+    std::fill(v.begin(), v.begin() + HEAD_DIM, 0.f);
+    const Int8Data hq(q), hk(k), hv(v);
+    const DeviceBuffer<int8_t> bq(hq.bits), bk(hk.bits), bv(hv.bits);
+    DeviceBuffer<float> o(q.size());
+    Stream stream;
+    mma<HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, 64, 128, 4>(
+        stream, FlashAttentionMmaDetails{1, seqQ, seqK, false}, makeAttentionRead<int8_t>(bq.ptr, 1, seqQ, HEAD_DIM),
+        makeAttentionRead<int8_t>(bk.ptr, 1, seqK, HEAD_DIM), makeAttentionRead<int8_t>(bv.ptr, 1, seqK, HEAD_DIM), noStages(),
+        int8Products(), int8Softmax(HEAD_DIM, hq.scale, hk.scale, hv.scale), floatPairWrite<HEAD_DIM>(o.ptr, 1, seqQ));
+    stream.sync();
+    gpuErrchk(cudaGetLastError());
+    const double others = seqK - 1, p = std::exp(-(double)score), sum = 1.0 + others * p;
+    const std::vector<double> inU8(q.size(), others * std::nearbyint(255.0 * p) / 255.0 / sum);
+    std::ostringstream text;
+    text << name << ": the output in u8 is " << inU8[0] << ", the exact one " << others * p / sum;
+    report(text.str(), maxError(o.download(), inU8), 1e-5);
+}
+
+// The pack of P on known values: the largest one, 0, 0.5 (127.5 is the only tie, 128 its even neighbour) and 0.25; then the
+// two sides of 0.5 / 255, the limit of the format, and of 1.5 / 255
+static void testPackU8x4() {
+    const uint32_t large = PackU8x4::exec(make_tuple(1.f, 0.f, 0.5f, 0.25f));
+    const uint32_t small = PackU8x4::exec(make_tuple(0.00195f, 0.00197f, 0.00588f, 0.0059f));
+    const bool ok = large == 0x408000ffu && small == 0x02010100u;
+    std::cout << (ok ? "ok   " : "FAIL ") << "PackU8x4: 0x" << std::hex << large << " 0x" << small << std::dec << std::endl;
+    failures += ok ? 0 : 1;
+}
+
+static void testInt8Products() {
+    testMmaInt8Integers<64, 64, 128>("FA-MMA int8 integers dense d64 b2 s512", 2, 512, 512, false, 1.0, 101);
+    testMmaInt8Integers<64, 64, 128>("FA-MMA int8 integers dense d64 ragged s67/s333", 2, 67, 333, false, 0.25, 102);
+    testMmaInt8Integers<64, 64, 64>("FA-MMA int8 integers causal d64 ragged s301", 2, 301, 301, true, 0.25, 103);
+    testMmaInt8Integers<128, 64, 64>("FA-MMA int8 integers dense d128 ragged s70/s300", 2, 70, 300, false, 0.25, 104);
+    testMmaInt8Integers<128, 64, 64>("FA-MMA int8 integers causal d128 b2 s200", 2, 200, 200, true, 1.0, 105);
+    testMmaInt8Integers<128, 64, 128>("FA-MMA int8 integers dense d128 b1 s2048->s260", 1, 2048, 260, false, 0.25, 106);
+    testMmaInt8Integers<256, 64, 64>("FA-MMA int8 integers causal d256 b1 s130", 1, 130, 130, true, 0.25, 107);
+    testMmaInt8<64, 64, 128>("FA-MMA int8 dense d64 b2 s512", 2, 512, 512, false, 111);
+    testMmaInt8<64, 64, 128>("FA-MMA int8 dense d64 ragged s67/s333", 2, 67, 333, false, 112);
+    testMmaInt8<64, 64, 64>("FA-MMA int8 causal d64 ragged s301", 2, 301, 301, true, 113);
+    testMmaInt8<64, 64, 128>("FA-MMA int8 causal d64 b1 s4096", 1, 4096, 4096, true, 114);
+    testMmaInt8<128, 64, 64>("FA-MMA int8 dense d128 ragged s70/s300", 2, 70, 300, false, 115);
+    testMmaInt8<128, 64, 64>("FA-MMA int8 causal d128 b2 s200", 2, 200, 200, true, 116);
+    testMmaInt8<128, 64, 128>("FA-MMA int8 dense d128 b1 s2048->s260", 1, 2048, 260, false, 117);
+    testMmaInt8OneHighScore("FA-MMA int8 one key 8 above 1023 others", 1024, 8.f);
+    testMmaInt8OneHighScore("FA-MMA int8 one key 6 above 4095 others", 4096, 6.f);
+}
+
 int launch() {
     int device = 0, major = 0;
     gpuErrchk(cudaGetDevice(&device));
@@ -1287,6 +1501,8 @@ int launch() {
     testPackF16x2();
     testPackE4m3x4();
     testFp8Products<fp8ProductCompiles()>();
+    testPackU8x4();
+    testInt8Products();
     if (failures == 0) { return 0; }
     std::cout << failures << " FlashAttentionMmaDPP check(s) FAILED" << std::endl;
     return -1;
