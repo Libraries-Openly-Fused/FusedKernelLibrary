@@ -429,6 +429,48 @@ static void testRules() {
     }
 }
 
+// PackE4m3x4AtOnce gives the words of PackE4m3x4, and a call with it the same output
+static void testPackedAtOnce() {
+    // The values of e4m3, the middles between two of them, the floats next to a middle, and any other float
+    std::mt19937 rng(132);
+    std::vector<float> x;
+    for (int bits = 0; bits < 256; ++bits) {
+        __nv_fp8_e4m3 value, next;
+        value.__x = static_cast<unsigned char>(bits);
+        next.__x = static_cast<unsigned char>(bits + 1);
+        const float middle = 0.5f * (valueOf(value) + valueOf(next));
+        x.insert(x.end(), { valueOf(value), middle, nextafterf(middle, -FLT_MAX), nextafterf(middle, FLT_MAX) });
+    }
+    while (x.size() < (1u << 20)) {
+        const uint32_t bits = static_cast<uint32_t>(rng());
+        x.emplace_back();
+        std::memcpy(&x.back(), &bits, sizeof(float));
+    }
+    long different = 0;
+    for (size_t i = 0; i + 4 <= x.size(); ++i) {   // every value in each of the four places
+        const auto four = make_tuple(x[i], x[i + 1], x[i + 2], x[i + 3]);
+        different += PackE4m3x4AtOnce::exec(four) != PackE4m3x4::exec(four) ? 1 : 0;
+    }
+    report("FA-TMEM FP8 four values packed at once", different == 0,
+           std::to_string(different) + " of " + std::to_string(x.size() - 3) + " words differ from PackE4m3x4");
+
+    constexpr int D = 64;
+    const FlashAttentionMmaDetails details{ 1, 200, 200, true };
+    const Operand<__nv_fp8_e4m3> q(randomValues(1, 200, D, rng)), k(randomValues(1, 200, D, rng)),
+                                 v(randomValues(1, 200, D, rng));
+    const float scale2 = LOG2E / std::sqrt(static_cast<float>(D)) * q.scale * k.scale;
+    const auto softmax = softmaxOfPairs<__nv_fp8_e4m3>(scale2, v.scale, KeepScore::build(), MaskOutsideScore::build(),
+                                                       Exp2ScaledProbabilityPair::build(scale2));
+    const auto atOnce = make_tuple(get<0>(softmax), get<1>(softmax), get<2>(softmax), get<3>(softmax), get<4>(softmax),
+                                   get<5>(softmax), get<6>(softmax), get<7>(softmax), get<8>(softmax), get<9>(softmax),
+                                   get<10>(softmax), PackE4m3x4AtOnce::build(), get<12>(softmax), get<13>(softmax));
+    CpuBlock block, expectedBlock;
+    const bool same = runOnCpu<D, 0, 0>(block, details, q.bits, k.bits, v.bits, atOnce) ==
+                      runOnCpu<D, 0, 0>(expectedBlock, details, q.bits, k.bits, v.bits, softmax);
+    report("FA-TMEM FP8 causal d64 s200 with the values packed at once", same && block.broken.empty(),
+           same ? "the output of PackE4m3x4" : "another output than with PackE4m3x4");
+}
+
 // The descriptors and the instruction words, against values made by hand from the tables 49 and 51 of the PTX ISA
 static void testBits() {
     using attention_tmem_detail::SharedTile;
@@ -464,6 +506,7 @@ int launch() {
     using Fp8 = __nv_fp8_e4m3;
     using Bf16 = __nv_bfloat16;
     testBits();
+    testPackedAtOnce();
     testAttention<64, Fp8>("FA-TMEM FP8 dense d64 b2 s256", 2, 256, 256, false, 101);
     testAttention<64, Fp8>("FA-TMEM FP8 dense d64 ragged s67->s333", 2, 67, 333, false, 102);
     testAttention<64, Fp8>("FA-TMEM FP8 dense d64 ragged s300->s1", 1, 300, 1, false, 103);

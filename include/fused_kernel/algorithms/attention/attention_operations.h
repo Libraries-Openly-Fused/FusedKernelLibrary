@@ -600,6 +600,19 @@ public:
         return low | (high << 16);
     }
 };
+// The same word from the constructor of __nv_fp8x4_e4m3, with one instruction less. It is here to be measured on the GPUs
+// with tensor memory (FlashAttentionTmemDPP)
+struct PackE4m3x4AtOnce {
+private:
+    using SelfType = PackE4m3x4AtOnce;
+public:
+    FK_STATIC_STRUCT(PackE4m3x4AtOnce, SelfType)
+    using Parent = UnaryOperation<Tuple<float, float, float, float>, uint32_t, PackE4m3x4AtOnce>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+        return __nv_fp8x4_e4m3(make_float4(get<0>(input), get<1>(input), get<2>(input), get<3>(input))).__x;
+    }
+};
 #endif
 
 // A pair of adjacent outputs as one bf16x2 word, rounded to nearest: float2 -> uint32_t (fused before a write of the

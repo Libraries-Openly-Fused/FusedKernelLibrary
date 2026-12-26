@@ -838,10 +838,11 @@ static Result testBlocks() {
  * value at a time and two at a time. The other GPUs have no such instructions: there a pair is two of them, and the cycles
  * are the same. */
 static const std::string PAIR_FORMS = "the pair forms give the bits of the IOps for one value",
-                         OF_PAIR_FORMS = "AttentionInitPair to InvSumPair (attention_operations.h)";
+                         OF_PAIR_FORMS = "AttentionInitPair to InvSumPair, PackE4m3x4AtOnce (attention_operations.h)";
 
 // Thread i compares the results for the values 2 i and 2 i + 1 of x, and of y for the sums. different: how many threads find
-// another bit in the probability, in the one of a tile that crosses the shape, in the sum and in the product with a factor
+// another bit in the probability, in the one of a tile that crosses the shape, in the sum, in the product with a factor, and
+// in the word of four e4m3 from PackE4m3x4AtOnce
 static __global__ void comparePairs(const float* x, const float* y, const int n, const float scale, int* different) {
     const int i = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
@@ -866,6 +867,8 @@ static __global__ void comparePairs(const float* x, const float* y, const int n,
     for (int r = 0; r < 4; ++r) {
         if (isOther(pairs[r].x, expected[r].x) || isOther(pairs[r].y, expected[r].y)) atomicAdd(different + r, 1);
     }
+    const auto four = make_tuple(a, b, c, d);
+    if (PackE4m3x4AtOnce::exec(four) != PackE4m3x4::exec(four)) atomicAdd(different + 4, 1);
 }
 
 // v a + b for two values: with one fma for both, if the compiler has it for this GPU, or with two
@@ -927,7 +930,7 @@ static Result testPairForms() {
         }
     }
     const DeviceBuffer<float> deviceX(x), deviceY(y);
-    const DeviceBuffer<int> different(std::vector<int>(4, 0));
+    const DeviceBuffer<int> different(std::vector<int>(5, 0));
     comparePairs<<<N / 2 / THREADS, THREADS>>>(deviceX.ptr, deviceY.ptr, N, 0.02f, different.ptr);
     // The same values one at a time and in pairs, on one SM
     std::vector<float> start(static_cast<size_t>(THREADS) * FMA_VALUES);
@@ -943,8 +946,8 @@ static Result testPairForms() {
     const auto longest = [](const std::vector<long long>& c) { return *std::max_element(c.begin(), c.end()); };
     const long long one = longest(cyclesOfSingle.download()), two = longest(cyclesOfPaired.download());
     std::string text;
-    const char* const names[] = { "probability", "edge probability", "sum", "product with a factor" };
-    for (int r = 0; r < 4; ++r) {
+    const char* const names[] = { "probability", "edge probability", "sum", "product with a factor", "word of four e4m3" };
+    for (int r = 0; r < 5; ++r) {
         if (count[r] != 0) {
             text += std::to_string(count[r]) + " of " + std::to_string(N / 2) + " pairs differ in the " + names[r] + ", ";
         }
