@@ -572,7 +572,7 @@ static void testMmaSplit(const char* name, const int bh, const int seqQ, const i
 // K and V quantised with one fp32 scale per token (int8, or fp8 e4m3), copied as bytes and staged with
 // TokenDequantStage<T> (COPY_THEN_STAGE), on the tiles of the automatic choice; the oracle reads the dequantised values
 // rounded to bf16, as the stage gives them to the tensor cores
-template <int HEAD_DIM, typename T>
+template <int HEAD_DIM, int BQ, typename T>
 static void testMmaQuant(const char* name, const int bh, const int seqQ, const int seqK, const bool causal, const double tol,
                          const unsigned seed) {
     constexpr bool FP8 = !std::is_same_v<T, int8_t>;
@@ -612,7 +612,6 @@ static void testMmaQuant(const char* name, const int bh, const int seqQ, const i
     DeviceBuffer<float> o(nQ);
 
     const FlashAttentionMmaTiles tiles = flashAttentionMmaTiles<HEAD_DIM, AttentionStaging::COPY_THEN_STAGE>(bh, seqQ, causal);
-    constexpr int BQ = HEAD_DIM <= 64 ? 128 : 64;
     if (tiles.blockQ != BQ || tiles.blockKV != 32 || tiles.numWarps != 4) {
         std::cout << "FAIL " << name << ": automatic choice " << tiles.blockQ << "x" << tiles.blockKV << "x" << tiles.numWarps
                   << ", expected " << BQ << "x32x4" << std::endl;
@@ -1179,10 +1178,10 @@ int launch() {
     testMmaSplit<64>("FA-MMA split-KV d64 b2 s64->s1024", 2, 64, 1024, false, TOL, 21);
     testMmaSplit<64>("FA-MMA split-KV causal d64 b1 s1024", 1, 1024, 1024, true, TOL, 22);
     testMmaSplit<128>("FA-MMA split-KV d128 ragged b2 s70->s1500", 2, 70, 1500, false, TOL, 23);
-    testMmaQuant<64, int8_t>("FA-MMA int8 K/V staged d64 causal s256", 2, 256, 256, true, TOL, 31);
-    testMmaQuant<128, int8_t>("FA-MMA int8 K/V staged d128 ragged s70/s300", 2, 70, 300, false, TOL, 32);
-    testMmaQuant<64, __nv_fp8_e4m3>("FA-MMA fp8 e4m3 K/V staged d64 dense s128", 2, 128, 128, false, TOL, 33);
-    testMmaQuant<128, __nv_fp8_e4m3>("FA-MMA fp8 e4m3 K/V staged d128 causal s200", 2, 200, 200, true, TOL, 34);
+    testMmaQuant<64, 128, int8_t>("FA-MMA int8 K/V staged d64 causal s256", 2, 256, 256, true, TOL, 31);
+    testMmaQuant<128, 128, int8_t>("FA-MMA int8 K/V staged d128 ragged s70/s300", 2, 70, 300, false, TOL, 32);
+    testMmaQuant<64, 128, __nv_fp8_e4m3>("FA-MMA fp8 e4m3 K/V staged d64 dense s128", 2, 128, 128, false, TOL, 33);
+    testMmaQuant<128, 64, __nv_fp8_e4m3>("FA-MMA fp8 e4m3 K/V staged d128 causal s200", 2, 200, 200, true, TOL, 34);
     testMmaRegisters<64>("FA-MMA register schedule, Q read.then(Mul(0.5)), d64 causal s200", 2, 200, 200, true, TOL, 35);
     testMmaRegisters<128>("FA-MMA register schedule, Q read.then(Mul(0.5)), d128 ragged s70/s300", 2, 70, 300, false, TOL, 36);
     testMmaScoreMods(TOL);

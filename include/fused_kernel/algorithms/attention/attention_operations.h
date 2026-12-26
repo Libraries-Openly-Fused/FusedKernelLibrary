@@ -543,6 +543,16 @@ struct TokenDequantStageParams {
 // a token, the Point of the first one (x the column, y the token, z the plane), whether the token is inside the sequence>
 // -> the 8 values as bf16, in 4 bf16x2 words (uint4): float(byte as T) * the token's scale, rounded to nearest. A token
 // outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or __nv_fp8_e4m3.
+//
+// A stage with a VALUE PER TOKEN, here the scale. Read from GPU memory at the moment of the conversion, it makes every tile
+// wait for the memory. A stage can let FlashAttentionMmaDPP copy it ahead, together with the bytes, by declaring:
+//   TokenValue                   its type, trivially copyable, of 4, 8 or 16 bytes and aligned to its size
+//   tokenValueAt(token, params)  the address of the value of a token inside the sequence (y the token, z the plane), in GPU
+//                                memory. The DPP does not read it, it only copies the bytes to shared memory
+//   exec(input, value)           the stage with the value in place of the parameters, the same result as exec(input, params).
+//                                The value is a const TokenValue& to shared memory. A token outside the sequence gets a
+//                                value of zero bytes
+// A stage without TokenValue reads what it needs in exec(input, params), as TransformDPP uses this one.
 template <typename T>
 struct TokenDequantStage {
 private:
@@ -551,10 +561,18 @@ public:
     FK_STATIC_STRUCT(TokenDequantStage, SelfType)
     using Parent = BinaryOperation<Tuple<uint64_t, Point, bool>, TokenDequantStageParams, uint4, TokenDequantStage<T>>;
     DECLARE_BINARY_PARENT
+    using TokenValue = float;
+    FK_HOST_DEVICE_STATIC const TokenValue* tokenValueAt(const Point token, const ParamsType& params) {
+        return params.scales + (long)token.z * params.seq + token.y;
+    }
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const ParamsType& params) {
-        const Point token = get<1>(input);
-        const float sc = get<2>(input) ? params.scales[(long)token.z * params.seq + token.y] : 0.f;
-        const uint64_t packed = get<0>(input);
+        return convert(get<0>(input), get<2>(input) ? *tokenValueAt(get<1>(input), params) : 0.f);
+    }
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const TokenValue& scale) {
+        return convert(get<0>(input), get<2>(input) ? scale : 0.f);
+    }
+private:
+    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float sc) {
         uint32_t words[4];
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
