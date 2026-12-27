@@ -103,7 +103,11 @@ public:
 
     FK_HOST_DEVICE_FUSE float exec(const Point thread, const ParamsType& params) {
 #if defined(__CUDA_ARCH__)
-        return __bfloat162float(*PtrAccessor<ND::_3D>::cr_point(thread, params));
+        // The hint keeps the loads global: nvcc 13.4 loses the address space of a __grid_constant__ pointer in kernels with
+        // inline assembly (__bfloat162float has it) on sm_100 and later, and generic loads stop the unrolling of the loop.
+        const __nv_bfloat16* const element = PtrAccessor<ND::_3D>::cr_point(thread, params);
+        __builtin_assume(__isGlobal(element));
+        return __bfloat162float(*element);
 #else
         return 0.f;  // host never executes this
 #endif

@@ -17,9 +17,12 @@
 #include <tests/main.h>
 
 #include <fused_kernel/algorithms/attention/flash_attention.h>
+#include <fused_kernel/algorithms/attention/flash_attention_mma.h>
 #include <fused_kernel/algorithms/attention/attention_operations.h>
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
 #include <fused_kernel/algorithms/basic_ops/memory_operations.h>
+
+#include <cuda_bf16.h>
 
 #include <cmath>
 #include <iostream>
@@ -94,28 +97,37 @@ static void attention(Stream& stream, const QRead& qRead, const KRead& kRead, co
                            softmax, output);
 }
 
-template <int HEAD_DIM>
+// A random number as an element of Q, K or V, and the value of that element for the oracle: in bf16 the rounded one
+static void setElement(float& element, double& value, const float x) { element = x; value = x; }
+static void setElement(__nv_bfloat16& element, double& value, const float x) {
+    element = __float2bfloat16(x);
+    value = __bfloat162float(element);
+}
+
+// Q, K and V of type T: float, or __nv_bfloat16 (read as float by Bf16AttentionRead, so the tolerance is the same)
+template <int HEAD_DIM, typename T = float>
 static void testDense(const char* name, const int bh, const int seqQ, const int seqK,
                       const bool causal, const double tol, const unsigned seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
     const size_t nQ = (size_t)bh * seqQ * HEAD_DIM, nK = (size_t)bh * seqK * HEAD_DIM;
-    std::vector<float> hq(nQ), hk(nK), hv(nK);
+    std::vector<T> hq(nQ), hk(nK), hv(nK);
     std::vector<double> dq(nQ), dk(nK), dv(nK), dref;
-    for (size_t i = 0; i < nQ; ++i) { hq[i] = dist(rng); dq[i] = hq[i]; }
-    for (size_t i = 0; i < nK; ++i) { hk[i] = dist(rng); dk[i] = hk[i]; }
-    for (size_t i = 0; i < nK; ++i) { hv[i] = dist(rng); dv[i] = hv[i]; }
+    for (size_t i = 0; i < nQ; ++i) setElement(hq[i], dq[i], dist(rng));
+    for (size_t i = 0; i < nK; ++i) setElement(hk[i], dk[i], dist(rng));
+    for (size_t i = 0; i < nK; ++i) setElement(hv[i], dv[i], dist(rng));
     cpuAttention(dq, dk, dv, dref, bh, seqQ, seqK, HEAD_DIM,
                  1.0 / std::sqrt((double)HEAD_DIM), causal);
 
-    float *q, *k, *v, *o;
-    gpuErrchk(cudaMalloc(&q, nQ * sizeof(float)));
-    gpuErrchk(cudaMalloc(&k, nK * sizeof(float)));
-    gpuErrchk(cudaMalloc(&v, nK * sizeof(float)));
+    T *q, *k, *v;
+    float* o;
+    gpuErrchk(cudaMalloc(&q, nQ * sizeof(T)));
+    gpuErrchk(cudaMalloc(&k, nK * sizeof(T)));
+    gpuErrchk(cudaMalloc(&v, nK * sizeof(T)));
     gpuErrchk(cudaMalloc(&o, nQ * sizeof(float)));
-    gpuErrchk(cudaMemcpy(q, hq.data(), nQ * sizeof(float), cudaMemcpyHostToDevice));
-    gpuErrchk(cudaMemcpy(k, hk.data(), nK * sizeof(float), cudaMemcpyHostToDevice));
-    gpuErrchk(cudaMemcpy(v, hv.data(), nK * sizeof(float), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(q, hq.data(), nQ * sizeof(T), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(k, hk.data(), nK * sizeof(T), cudaMemcpyHostToDevice));
+    gpuErrchk(cudaMemcpy(v, hv.data(), nK * sizeof(T), cudaMemcpyHostToDevice));
 
     Stream stream;
     const auto qRead = makeAttentionRead(q, bh, seqQ, HEAD_DIM);
@@ -409,6 +421,10 @@ int launch() {
     testDense<64>("FA dense d64 ragged s67/s131", 2, 67, 131, false, 5e-6, 2);
     testDense<32>("FA dense d32 cross s32->s96", 2, 32, 96, false, 5e-6, 3);
     testDense<128>("FA dense d128 b1 s64", 1, 64, 64, false, 5e-6, 4);
+    testDense<64, __nv_bfloat16>("FA bf16 d64 b2 s64 causal", 2, 64, 64, true, 5e-6, 10);
+    testDense<64, __nv_bfloat16>("FA bf16 d64 ragged s67/s131", 2, 67, 131, false, 5e-6, 11);
+    testDense<128, __nv_bfloat16>("FA bf16 d128 b1 s64 causal", 1, 64, 64, true, 5e-6, 12);
+    testDense<128, __nv_bfloat16>("FA bf16 d128 ragged s67/s131", 1, 67, 131, false, 5e-6, 13);
     testInt8KV<64>("FA int8-KV d64 b2 s64 causal", 2, 64, 64, true, 5e-6, 5);
     testInt8KV<64>("FA int8-KV d64 ragged s50/s100", 2, 50, 100, false, 5e-6, 6);
     testFusedEpilogue();
