@@ -445,14 +445,16 @@ public:
 };
 
 namespace attention_mma_detail {
-// The tiles that the short type takes, one choice per HEAD_DIM: rows of a block, keys of a tile, waves. Measured on an
-// RX 9060 (gfx1200) with products in bf16, fp16 and e4m3, dense and causal, S 512 and 4096. A wave has two strips of 16
-// rows with HEAD_DIM 64 and one with 128: with more, the registers of a wave do not hold Q and the output
-template <int HEAD_DIM>
+// The tiles that the short type takes: rows of a block, keys of a tile, waves. One choice per HEAD_DIM and staging of K and
+// V, measured on an RX 9060 (gfx1200) dense and causal with S 512 and 4096. A wave has two strips of 16 rows with HEAD_DIM
+// 64 and one with 128: with more, the registers of a wave do not hold Q and the output. A block converts the K and V of
+// COPY_THEN_STAGE for its own rows only, so there larger tiles, and with HEAD_DIM 128 more rows, are faster.
+template <int HEAD_DIM, AttentionStaging KV_STAGING>
 struct AmdTiles {
-    static constexpr int BLOCK_Q = HEAD_DIM <= 64 ? 256 : 128;
-    static constexpr int BLOCK_KV = HEAD_DIM <= 64 ? 32 : 64;
-    static constexpr int NUM_WARPS = 8;
+    static constexpr bool STAGE_KV = KV_STAGING == AttentionStaging::COPY_THEN_STAGE;
+    static constexpr int BLOCK_Q = HEAD_DIM <= 64 || STAGE_KV ? 256 : 128;
+    static constexpr int BLOCK_KV = HEAD_DIM <= 64 && !STAGE_KV ? 32 : 64;
+    static constexpr int NUM_WARPS = HEAD_DIM > 64 && STAGE_KV ? 16 : 8;
 };
 
 // Whether the current device has the matrix instructions of gfx12 (asked once)
@@ -556,7 +558,7 @@ private:
     using DPP = FlashAttentionMmaDPP<ParArch::GPU_AMD, HEAD_DIM, Q_STAGING, KV_STAGING, void, void, void, void, void,
                                      void, void, BLOCK_Q, BLOCK_KV, NUM_WARPS>;
     using SelfType = Executor<DPP>;
-    using Tiles = attention_mma_detail::AmdTiles<HEAD_DIM>;
+    using Tiles = attention_mma_detail::AmdTiles<HEAD_DIM, KV_STAGING>;
 public:
     FK_STATIC_STRUCT(Executor, SelfType)
     FK_HOST_FUSE ParArch parArch() { return ParArch::GPU_AMD; }

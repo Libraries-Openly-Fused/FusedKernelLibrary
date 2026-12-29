@@ -394,7 +394,11 @@ FK_HOST_DEVICE_STATIC uint32_t toBf16x2(const float lo, const float hi) {
     uint32_t l, h;
     memcpy(&l, &lo, sizeof(l));
     memcpy(&h, &hi, sizeof(h));
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(h + 0x8000u, l + 0x8000u, 0x07060302u);   // the upper halves of both, one instruction
+#else
     return ((l + 0x8000u) >> 16) | ((h + 0x8000u) & 0xffff0000u);
+#endif
 }
 FK_HOST_DEVICE_STATIC uint32_t toF16x2(const float lo, const float hi) {
     const _Float16 halves[2] = { static_cast<_Float16>(lo), static_cast<_Float16>(hi) };
