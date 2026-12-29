@@ -151,9 +151,24 @@ struct Quantised {
     void release() { gpuErrchk(GPU(Free)(data)); gpuErrchk(GPU(Free)(deviceScales)); }
 };
 
-// The attention of a Shape on q, k and v, with the products of Format and a float output. epilogue: an operation on the
-// result, float -> float, fused into the kernel
-template <int HEAD_DIM, typename Format, typename KV, typename Epilogue>
+// The write of the output: pairs of floats, or pairs of bf16 in a word
+template <typename Out>
+static auto writeOf(Out* out, const Shape& shape, const int headDim) {
+    using Pair = std::conditional_t<std::is_same_v<Out, float>, float2, uint>;
+    const auto write = PerThreadWrite<ND::_3D, Pair>::build(RawPtr<ND::_3D, Pair>{
+        reinterpret_cast<Pair*>(out), PtrDims<ND::_3D>(headDim / 2, shape.seqQ, shape.bh, 1, headDim * sizeof(Out)) });
+    if constexpr (std::is_same_v<Out, float>) { return write; } else { return Float2ToBf16x2::build().then(write); }
+}
+static float asFloat(const float value) { return value; }
+static float asFloat(const bf16 value) { return __bfloat162float(value); }
+template <typename Out>
+static Out fromFloat(const float value) {
+    if constexpr (std::is_same_v<Out, float>) { return value; } else { return __float2bfloat16(value); }
+}
+
+// The attention of a Shape on q, k and v, with the products of Format and an output in Out (float or bf16), returned as
+// float. epilogue: an operation on the result, float -> float, fused into the kernel
+template <int HEAD_DIM, typename Format, typename Out = float, typename KV, typename Epilogue>
 static std::vector<float> gpuAttention(const std::vector<typename Format::Element>& q, KV k, KV v, const Shape& shape,
                                        const Epilogue& epilogue) {
     using T = typename Format::Element;
@@ -161,7 +176,7 @@ static std::vector<float> gpuAttention(const std::vector<typename Format::Elemen
     T* const dq = upload(q);
     k.toDevice();
     v.toDevice();
-    float* const out = upload(std::vector<float>(n + GUARD, NAN));
+    Out* const out = upload(std::vector<Out>(n + GUARD, fromFloat<Out>(NAN)));
 
     Stream stream;
     const float scale = LOG2E / std::sqrt(static_cast<float>(HEAD_DIM));
@@ -177,13 +192,13 @@ static std::vector<float> gpuAttention(const std::vector<typename Format::Elemen
                    Exp2ScaledEdgeProbability::build(scale), Add<float, float, float, UnaryType>::build(),
                    Mul<float, float, float, UnaryType>::build(), Format::pack(), InvSum::build(),
                    Mul<float, float, float, UnaryType>::build().then(epilogue)),
-        PerThreadWrite<ND::_3D, float2>::build(RawPtr<ND::_3D, float2>{
-            reinterpret_cast<float2*>(out),
-            PtrDims<ND::_3D>(HEAD_DIM / 2, shape.seqQ, shape.bh, 1, HEAD_DIM * sizeof(float)) }));
+        writeOf(out, shape, HEAD_DIM));
     stream.sync();
 
-    std::vector<float> host(n + GUARD);
-    gpuErrchk(GPU(Memcpy)(host.data(), out, host.size() * sizeof(float), GPU(MemcpyDeviceToHost)));
+    std::vector<Out> written(n + GUARD);
+    gpuErrchk(GPU(Memcpy)(written.data(), out, written.size() * sizeof(Out), GPU(MemcpyDeviceToHost)));
+    std::vector<float> host;
+    for (const Out value : written) { host.push_back(asFloat(value)); }
     k.release();
     v.release();
     gpuErrchk(GPU(Free)(dq));
@@ -314,6 +329,36 @@ static void testPeaked(const std::string& format, const float one, const double 
             std::vector<double>(BH * perHead, one * others / (1.0 + others)), one * tolerance);
 }
 
+// A NaN of the inputs or of the step after the attention is a NaN in a bf16 output. 0x7fffffff, the NaN of CUDA, is the one
+// that an addition for rounding would carry into the sign
+static void testNan() {
+    constexpr int D = 64;
+    const Shape shape{ 3, 200, 333, false };
+    const uint32_t bits = 0x7fffffffu;
+    float nan;
+    memcpy(&nan, &bits, sizeof(nan));
+    const std::vector<bf16> q((size_t)shape.bh * shape.seqQ * D, __float2bfloat16(0.5f));
+    Quantised<int8_t> k, v;
+    k.elements.assign((size_t)shape.bh * shape.seqK * D, 64);
+    k.scales.assign((size_t)shape.bh * shape.seqK, 1.f / 128.f);
+    v = k;
+    k.scales[5] = nan;                  // head 0: one key
+    v.scales[shape.seqK + 332] = nan;   // head 1: the last value; head 2 has no NaN
+    const std::vector<float> got = gpuAttention<D, Bf16Format, bf16>(q, k, v, shape, nothing());
+    const size_t head = (size_t)shape.seqQ * D;
+    size_t nans[3] = {}, others = 0;
+    for (size_t i = 0; i < 3 * head; ++i) { nans[i / head] += std::isnan(got[i]); }
+    for (size_t i = 2 * head; i < 3 * head; ++i) { others += got[i] != 0.5f; }
+    check("a NaN scale of one key, and of one value", nans[0] == head && nans[1] == head && nans[2] == 0 && others == 0,
+          std::to_string(nans[0]) + ", " + std::to_string(nans[1]) + " and " + std::to_string(nans[2]) + " NaNs of " +
+              std::to_string(head) + ", " + std::to_string(others) + " wrong values in the head without one");
+    v.scales = k.scales = std::vector<float>(k.scales.size(), 1.f / 128.f);
+    const std::vector<float> after = gpuAttention<D, Bf16Format, bf16>(q, k, v, shape, Mul<float>::build(nan));
+    const size_t kept = std::count_if(after.begin(), after.begin() + 3 * head, [](const float x) { return std::isnan(x); });
+    check("a NaN of the step after the attention", kept == 3 * head,
+          std::to_string(kept) + " NaNs of " + std::to_string(3 * head));
+}
+
 template <typename Call>
 static void expectThrow(const std::string& name, const Call& call) {
     try {
@@ -373,6 +418,7 @@ static int runTests() {
     testPeaked<F16Format>("fp16", 1.f, 4e-4);
     testQuantisedShapes<int8_t>("bf16 with int8 K and V", 3e-3);
     testQuantisedShapes<e4m3>("bf16 with e4m3 K and V", 3e-3);
+    testNan();
     testFp8<fp8Compiles()>(has.fp8);
 
     // the executor refuses a read that is not (batchHeads, seq, HEAD_DIM)

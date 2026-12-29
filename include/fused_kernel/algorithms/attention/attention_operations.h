@@ -389,8 +389,26 @@ using e4m3 = __nv_fp8_e4m3;
 #else
 namespace attention_detail {
 // Two floats as the two halves of a word, the first in the low one, rounded to nearest. bf16: gfx12 has no conversion
-// instruction, so half a unit of the last place is added to the bits and the upper halves are taken (ties away from zero)
+// instruction, so half a unit of the last place is added to the bits and the upper halves are taken (ties away from zero).
+// The addition would carry a NaN with the bits 0x7fff8000 or above (0x7fffffff is the NaN of CUDA) into the sign, and it
+// would become -0. toBf16x2 keeps every quiet NaN, with one more instruction for each value.
 FK_HOST_DEVICE_STATIC uint32_t toBf16x2(const float lo, const float hi) {
+    int l, h;
+    memcpy(&l, &lo, sizeof(l));
+    memcpy(&h, &hi, sizeof(h));
+    const uint32_t low = static_cast<uint32_t>(l < 0x7fff7fff ? l : 0x7fff7fff);
+    const uint32_t high = static_cast<uint32_t>(h < 0x7fff7fff ? h : 0x7fff7fff);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(__builtin_elementwise_add_sat(high, 0x8000u),
+                                 __builtin_elementwise_add_sat(low, 0x8000u), 0x07060302u);
+#else
+    const uint32_t a = low + 0x8000u < low ? 0xffffffffu : low + 0x8000u;
+    const uint32_t b = high + 0x8000u < high ? 0xffffffffu : high + 0x8000u;
+    return a >> 16 | (b & 0xffff0000u);
+#endif
+}
+// The same without that instruction, for the loop over the keys: a NaN has to be the one of the arithmetic (0x7fc00000)
+FK_HOST_DEVICE_STATIC uint32_t toBf16x2Fast(const float lo, const float hi) {
     uint32_t l, h;
     memcpy(&l, &lo, sizeof(l));
     memcpy(&h, &hi, sizeof(h));
@@ -683,7 +701,8 @@ public:
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
 #if defined(FK_HIP_BACKEND)
-        return attention_detail::toBf16x2(get<0>(input), get<1>(input));
+        // a NaN is also in the sum of its row, which makes the whole row of the output NaN
+        return attention_detail::toBf16x2Fast(get<0>(input), get<1>(input));
 #else
         const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(get<0>(input), get<1>(input)));
         uint32_t r;
@@ -939,7 +958,12 @@ public:
         return convert(get<0>(input), get<2>(input) ? scale : 0.f);
     }
 private:
-    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float sc) {
+    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float scale) {
+#if defined(FK_HIP_BACKEND)
+        const float sc = scale == scale ? scale : __builtin_nanf("");   // the NaN that toBf16x2Fast keeps
+#else
+        const float sc = scale;
+#endif
         uint32_t words[4];
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -969,7 +993,7 @@ private:
 #endif
             }
 #if defined(FK_HIP_BACKEND)
-            words[h] = attention_detail::toBf16x2(lo, hi);
+            words[h] = attention_detail::toBf16x2Fast(lo, hi);
 #else
             const __nv_bfloat162 pair = __float22bfloat162_rn(make_float2(lo, hi));
             memcpy(&words[h], &pair, sizeof(uint32_t));
