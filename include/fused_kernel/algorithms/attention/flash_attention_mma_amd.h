@@ -356,12 +356,13 @@ public:
 
 namespace attention_mma_detail {
 // The tiles that the short type takes, one choice per HEAD_DIM: rows of a block, keys of a tile, waves. Measured on an
-// RX 9060 (gfx1200) with bf16, dense and causal, S 512 to 8192
+// RX 9060 (gfx1200) with products in bf16, fp16 and e4m3, dense and causal, S 512 and 4096. A wave has two strips of 16
+// rows with HEAD_DIM 64 and one with 128: with more, the registers of a wave do not hold Q and the output
 template <int HEAD_DIM>
 struct AmdTiles {
-    static constexpr int BLOCK_Q = 128;
+    static constexpr int BLOCK_Q = HEAD_DIM <= 64 ? 256 : 128;
     static constexpr int BLOCK_KV = HEAD_DIM <= 64 ? 32 : 64;
-    static constexpr int NUM_WARPS = HEAD_DIM <= 64 ? 4 : 8;
+    static constexpr int NUM_WARPS = 8;
 };
 
 // Whether the current device has the matrix instructions of gfx12 (asked once)
