@@ -45,7 +45,17 @@ FK_DEVICE_STATIC Fragment loadFragment(const uchar* address) {
 }
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
 #define FK_ATTENTION_GFX12 1
-// The same, transposed: 8 lanes load 8 elements each, and lane i of the 8 gets the elements i of all of them
+// The same, transposed: lane l gets column l % 16 of the 8 rows of its half of the wave. For it each lane loads 8 elements,
+// of the row and from the column that transposedRow and transposedColumn say: which lanes exchange elements depends on
+// their size (lanes 0 to 7 with 2 bytes; 0 to 3 and 8 to 11 with 1 byte)
+template <typename Fragment>
+FK_DEVICE_STATIC int transposedRow(const int lane) {
+    return sizeof(Fragment) == 16 ? lane & 7 : (lane & 3) + ((lane & 8) >> 1);
+}
+template <typename Fragment>
+FK_DEVICE_STATIC int transposedColumn(const int lane) {
+    return sizeof(Fragment) == 16 ? lane & 8 : (lane & 4) << 1;
+}
 template <typename Fragment>
 FK_DEVICE_STATIC Fragment loadFragmentTransposed(const uchar* address) {
     if constexpr (sizeof(Fragment) == 16) {
@@ -241,9 +251,10 @@ public:
             #pragma unroll
             for (int i = 0; i < WAVE_FRAGMENTS; ++i) {
                 const int f = fragmentAt(i);
-                const uint32_t key = ::min(tile + f / FRAGMENTS_D * MMA + laneHalf + lane % 8, details.seqK - 1);
+                const uint32_t key = ::min(tile + f / FRAGMENTS_D * MMA + laneHalf +
+                                           transposedRow<Fragment>(lane), details.seqK - 1);
                 vNext[i] = loadFragmentTransposed<Fragment>(
-                    vPlane + (key * TOKEN_B + (f % FRAGMENTS_D * MMA + (lane & 8)) * ELEMENT_B));
+                    vPlane + (key * TOKEN_B + (f % FRAGMENTS_D * MMA + transposedColumn<Fragment>(lane)) * ELEMENT_B));
             }
         };
         const auto store = [&](Fragment* tile, const Fragment (&from)[WAVE_FRAGMENTS]) {
