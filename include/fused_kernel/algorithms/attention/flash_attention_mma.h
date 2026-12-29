@@ -82,14 +82,17 @@
 #include <fused_kernel/algorithms/attention/flash_attention.h>
 #include <fused_kernel/algorithms/attention/attention_operations.h>
 
-#if (defined(__NVCC__) || CLANG_HOST_DEVICE)
+#if (defined(__NVCC__) || CLANG_HOST_DEVICE || defined(FK_HIP_BACKEND))
 
+#if !defined(FK_HIP_BACKEND)
 #include <cuda_bf16.h>
+#endif
 #include <string>
 #include <vector>
 
 namespace fk {
 
+#if !defined(FK_HIP_BACKEND)
 // ---- bf16 identity Read IOp, and the traits of the attention reads ---------
 // FlashDecodeDPP reads K and V with these (flash_decode.h); FlashAttentionMmaDPP does not use them.
 struct Bf16AttentionRead {
@@ -155,6 +158,8 @@ constexpr bool isFp8KVRead = false;
 #endif
 template <typename IOp>
 constexpr bool isInt8KVRead = std::is_same_v<typename IOp::Operation, Int8TokenDequantRead>;
+
+#endif // !defined(FK_HIP_BACKEND)
 
 /* BLOCK-SPARSE ATTENTION: a (bh, nQBlocks, nKVBlocks) uint8 mask at
  * (maskBQ x maskBKV) granularity. Inactive KV tiles are SKIPPED ENTIRELY —
@@ -249,6 +254,7 @@ struct FlashAttentionMmaSoftmax {
 };
 
 namespace attention_mma_detail {
+#if !defined(FK_HIP_BACKEND)
 __device__ __forceinline__ void ldmatrix_x4(uint32_t regs[4], uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
                  : "=r"(regs[0]), "=r"(regs[1]), "=r"(regs[2]), "=r"(regs[3])
@@ -298,6 +304,8 @@ __device__ __forceinline__ void cp_async_wait() {
 // ---- The check of the IOps that the executors make: iopsAreValid is a plain bool without errors inside, and the
 // reports have the static_asserts (one fails, and nothing else is instantiated after it)
 
+#endif // !defined(FK_HIP_BACKEND)
+
 // A compute IOp (Unary, Binary or Ternary, or a fusion of them) that takes exactly In and gives exactly Out
 template <typename IOp, typename In, typename Out, bool = isComputeType<IOp>>
 struct ComputeTakes : std::false_type {};
@@ -341,6 +349,20 @@ template <typename IOp>
 struct ProductDepth<IOp, std::void_t<decltype(IOp::Operation::DEPTH)>>
     : std::integral_constant<int, IOp::Operation::DEPTH> {};
 
+#if defined(FK_HIP_BACKEND)
+// A product IOp of the HIP back-end: the 16 x 16 x 16 fragments of gfx12 (MmaM16N16K16), 8 elements of k per lane. DEPTH is
+// here the one of the NVIDIA product with elements of the same size, because the checks and the pack IOp use it for that
+// size: 16 for 2-byte elements (operands of 16 bytes), 32 for 1-byte ones (8 bytes)
+template <typename ProductIOp>
+struct ProductCheck {
+    using Accumulators = Array<float, 8>;
+    template <typename Operand>
+    static constexpr bool takes = computeTakes<ProductIOp, Tuple<Operand, Operand, Accumulators>, Accumulators>;
+    static constexpr int DEPTH = takes<uint2> ? 32 : 16;
+    static constexpr bool fragments = takes<uint4> || takes<uint2>;
+    static constexpr bool valid = fragments;
+};
+#else
 // One product: the fragments that it takes and gives, and its DEPTH
 template <typename ProductIOp>
 struct ProductCheck {
@@ -348,6 +370,7 @@ struct ProductCheck {
     static constexpr bool fragments = computeTakes<ProductIOp, Tuple<uint4, uint2, float4>, float4>;
     static constexpr bool valid = fragments && (DEPTH == 16 || DEPTH == 32);
 };
+#endif // defined(FK_HIP_BACKEND)
 
 // Both products (Products a Tuple of two). DEPTH is 16 when they are not valid, for what is checked after them
 template <typename Products>
@@ -594,6 +617,10 @@ template <ParArch PA, int HEAD_DIM, AttentionStaging Q_STAGING = AttentionStagin
           typename OutputIOp = void, int BLOCK_Q = (HEAD_DIM <= 64 ? 128 : 64), int BLOCK_KV = 32, int NUM_WARPS = 4>
 struct FlashAttentionMmaDPP;
 
+#if defined(FK_HIP_BACKEND)
+} // namespace fk
+#include <fused_kernel/algorithms/attention/flash_attention_mma_amd.h>
+#else
 template <int HEAD_DIM, AttentionStaging Q_STAGING, AttentionStaging KV_STAGING, typename QIOp, typename KIOp,
           typename VIOp, typename Stages, typename Products, typename Softmax, typename OutputIOp, int BLOCK_Q,
           int BLOCK_KV, int NUM_WARPS>
@@ -2546,6 +2573,8 @@ public:
 
 } // namespace fk
 
-#endif // defined(__NVCC__) || CLANG_HOST_DEVICE
+#endif // defined(FK_HIP_BACKEND)
+
+#endif // defined(__NVCC__) || CLANG_HOST_DEVICE || defined(FK_HIP_BACKEND)
 
 #endif // FK_ATTENTION_FLASH_ATTENTION_MMA_H
