@@ -126,28 +126,54 @@ static T* upload(const std::vector<T>& host) {
     return device;
 }
 
-// The attention of a Shape on q, k and v in Format, with a float output
-template <int HEAD_DIM, typename Format>
-static std::vector<float> gpuAttention(const std::vector<typename Format::Element>& q,
-                                       const std::vector<typename Format::Element>& k,
-                                       const std::vector<typename Format::Element>& v, const Shape& shape) {
+// K and V as they are stored: elements of the format of the products, or one byte per element (int8_t or e4m3) and an fp32
+// scale per token, which a stage inside the kernel converts to bf16
+template <typename T>
+struct Plain {
+    static constexpr AttentionStaging STAGING = AttentionStaging::COPY;
+    std::vector<T> elements;
+    T* data = nullptr;
+    void toDevice() { data = upload(elements); }
+    auto stage(const int) const { return NoStage{}; }
+    void release() { gpuErrchk(GPU(Free)(data)); }
+};
+template <typename T>
+struct Quantised {
+    static constexpr AttentionStaging STAGING = AttentionStaging::COPY_THEN_STAGE;
+    std::vector<T> elements;
+    std::vector<float> scales;
+    T* data = nullptr;
+    float* deviceScales = nullptr;
+    void toDevice() { data = upload(elements); deviceScales = upload(scales); }
+    auto stage(const int seq) const { return TokenDequantStage<T>::build({ deviceScales, seq }); }
+    void release() { gpuErrchk(GPU(Free)(data)); gpuErrchk(GPU(Free)(deviceScales)); }
+};
+
+// The attention of a Shape on q, k and v, with the products of Format and a float output. epilogue: an operation on the
+// result, float -> float, fused into the kernel
+template <int HEAD_DIM, typename Format, typename KV, typename Epilogue>
+static std::vector<float> gpuAttention(const std::vector<typename Format::Element>& q, KV k, KV v, const Shape& shape,
+                                       const Epilogue& epilogue) {
     using T = typename Format::Element;
     const size_t n = (size_t)shape.bh * shape.seqQ * HEAD_DIM;
-    T *const dq = upload(q), *const dk = upload(k), *const dv = upload(v);
+    T* const dq = upload(q);
+    k.toDevice();
+    v.toDevice();
     float* const out = upload(std::vector<float>(n + GUARD, NAN));
 
     Stream stream;
     const float scale = LOG2E / std::sqrt(static_cast<float>(HEAD_DIM));
-    executeOperations<FlashAttentionMmaDPP<defaultParArch, HEAD_DIM>>(
+    executeOperations<FlashAttentionMmaDPP<defaultParArch, HEAD_DIM, AttentionStaging::COPY, KV::STAGING>>(
         stream, FlashAttentionMmaDetails{ shape.bh, shape.seqQ, shape.seqK, shape.causal },
-        makeAttentionRead<T>(dq, shape.bh, shape.seqQ, HEAD_DIM), makeAttentionRead<T>(dk, shape.bh, shape.seqK, HEAD_DIM),
-        makeAttentionRead<T>(dv, shape.bh, shape.seqK, HEAD_DIM), make_tuple(NoStage{}, NoStage{}, NoStage{}),
+        makeAttentionRead(dq, shape.bh, shape.seqQ, HEAD_DIM), makeAttentionRead(k.data, shape.bh, shape.seqK, HEAD_DIM),
+        makeAttentionRead(v.data, shape.bh, shape.seqK, HEAD_DIM),
+        make_tuple(NoStage{}, k.stage(shape.seqK), v.stage(shape.seqK)),
         make_tuple(Format::product(), Format::product()),
         make_tuple(AttentionInit::build(), KeepScore::build(), MaskOutsideScore::build(), FMax::build(),
                    Format::rowMax(scale), Exp2Difference::build(), MaxChanged::build(), Exp2ScaledProbability::build(scale),
                    Exp2ScaledEdgeProbability::build(scale), Add<float, float, float, UnaryType>::build(),
                    Mul<float, float, float, UnaryType>::build(), Format::pack(), InvSum::build(),
-                   Mul<float, float, float, UnaryType>::build()),
+                   Mul<float, float, float, UnaryType>::build().then(epilogue)),
         PerThreadWrite<ND::_3D, float2>::build(RawPtr<ND::_3D, float2>{
             reinterpret_cast<float2*>(out),
             PtrDims<ND::_3D>(HEAD_DIM / 2, shape.seqQ, shape.bh, 1, HEAD_DIM * sizeof(float)) }));
@@ -155,11 +181,16 @@ static std::vector<float> gpuAttention(const std::vector<typename Format::Elemen
 
     std::vector<float> host(n + GUARD);
     gpuErrchk(GPU(Memcpy)(host.data(), out, host.size() * sizeof(float), GPU(MemcpyDeviceToHost)));
-    for (void* p : { static_cast<void*>(dq), static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(out) }) {
-        gpuErrchk(GPU(Free)(p));
-    }
+    k.release();
+    v.release();
+    gpuErrchk(GPU(Free)(dq));
+    gpuErrchk(GPU(Free)(out));
     return host;
 }
+
+// The step after the attention: 1.5 o - 0.25, two operations; and none
+static auto affine() { return Mul<float>::build(1.5f).then(Add<float>::build(-0.25f)); }
+static auto nothing() { return Mul<float>::build(1.f); }
 
 // The largest difference to the reference; an element that was not written, or a write after the end, is a failure
 static void compare(const std::string& name, const std::vector<float>& got, const std::vector<double>& reference,
@@ -176,6 +207,11 @@ static void compare(const std::string& name, const std::vector<float>& got, cons
               " written after the end");
 }
 
+static std::string nameOf(const std::string& format, const int headDim, const Shape& shape) {
+    return format + ", HEAD_DIM " + std::to_string(headDim) + ", " + std::to_string(shape.bh) + " heads, " +
+        std::to_string(shape.seqQ) + " queries, " + std::to_string(shape.seqK) + " keys" + (shape.causal ? ", causal" : "");
+}
+
 template <int HEAD_DIM, typename Format>
 static void testRandom(const std::string& format, const Shape& shape, const double tolerance) {
     std::mt19937 generator(1000 * HEAD_DIM + shape.seqQ + 7 * shape.seqK);
@@ -189,23 +225,71 @@ static void testRandom(const std::string& format, const Shape& shape, const doub
             values[t].push_back(Format::value(x[t].back()));
         }
     }
-    compare(format + ", HEAD_DIM " + std::to_string(HEAD_DIM) + ", " + std::to_string(shape.bh) + " heads, " +
-                std::to_string(shape.seqQ) + " queries, " + std::to_string(shape.seqK) + " keys" +
-                (shape.causal ? ", causal" : ""),
-            gpuAttention<HEAD_DIM, Format>(x[0], x[1], x[2], shape),
-            cpuAttention(values[0], values[1], values[2], shape, HEAD_DIM), tolerance);
+    using KV = Plain<typename Format::Element>;
+    std::vector<double> reference = cpuAttention(values[0], values[1], values[2], shape, HEAD_DIM);
+    compare(nameOf(format, HEAD_DIM, shape),
+            gpuAttention<HEAD_DIM, Format>(x[0], KV{ x[1] }, KV{ x[2] }, shape, nothing()), reference, tolerance);
+    for (double& o : reference) { o = 1.5 * o - 0.25; }
+    compare(nameOf(format, HEAD_DIM, shape) + ", 1.5 o - 0.25 fused",
+            gpuAttention<HEAD_DIM, Format>(x[0], KV{ x[1] }, KV{ x[2] }, shape, affine()), reference, 1.5 * tolerance);
 }
 
-template <typename Format>
-static void testShapes(const std::string& format, const double tolerance) {
-    // tiles that divide the sequences, and not; more keys than queries, and fewer; one block, one row, one key
-    const std::vector<Shape> shapes{ { 3, 512, 512, false }, { 3, 512, 512, true },  { 2, 256, 1024, false },
+// Q in bf16, K and V in one byte (int8_t or e4m3) with a scale per token, which differ by a factor of up to 8. The
+// reference uses byte * scale as the kernel does, rounded to bf16
+template <int HEAD_DIM, typename T>
+static void testQuantised(const std::string& format, const Shape& shape, const double tolerance) {
+    std::mt19937 generator(2000 * HEAD_DIM + shape.seqQ + 7 * shape.seqK);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f), factor(0.125f, 1.f);
+    const float largest = std::is_same_v<T, int8_t> ? 127.f : 448.f;
+    std::vector<bf16> q;
+    std::vector<double> qValues, values[2];
+    Quantised<T> kv[2];
+    for (size_t i = 0; i < (size_t)shape.bh * shape.seqQ * HEAD_DIM; ++i) {
+        q.push_back(__float2bfloat16(uniform(generator)));
+        qValues.push_back(__bfloat162float(q.back()));
+    }
+    for (int t = 0; t < 2; ++t) {
+        for (size_t token = 0; token < (size_t)shape.bh * shape.seqK; ++token) {
+            kv[t].scales.push_back(factor(generator) / largest);
+            for (int c = 0; c < HEAD_DIM; ++c) {
+                const float x = largest * uniform(generator);
+                float stored;
+                if constexpr (std::is_same_v<T, int8_t>) {
+                    kv[t].elements.push_back(static_cast<int8_t>(std::lrint(x)));
+                    stored = kv[t].elements.back();
+                } else {
+                    kv[t].elements.push_back(T(x));
+                    stored = static_cast<float>(kv[t].elements.back());
+                }
+                values[t].push_back(__bfloat162float(__float2bfloat16(stored * kv[t].scales.back())));
+            }
+        }
+    }
+    compare(nameOf(format, HEAD_DIM, shape), gpuAttention<HEAD_DIM, Bf16Format>(q, kv[0], kv[1], shape, nothing()),
+            cpuAttention(qValues, values[0], values[1], shape, HEAD_DIM), tolerance);
+}
+
+// tiles that divide the sequences, and not; more keys than queries, and fewer; one block, one row, one key
+static const std::vector<Shape>& shapes() {
+    static const std::vector<Shape> all{ { 3, 512, 512, false }, { 3, 512, 512, true },  { 2, 256, 1024, false },
                                      { 2, 200, 333, false }, { 2, 333, 200, false }, { 2, 517, 517, true },
                                      { 2, 200, 333, true },  { 2, 333, 200, true },  { 5, 16, 700, false },
                                      { 3, 1, 1, true },      { 3, 1, 65, false },    { 2, 129, 31, true } };
-    for (const Shape& shape : shapes) {
+    return all;
+}
+template <typename Format>
+static void testShapes(const std::string& format, const double tolerance) {
+    for (const Shape& shape : shapes()) {
         testRandom<64, Format>(format, shape, tolerance);
         testRandom<128, Format>(format, shape, tolerance);
+    }
+}
+
+template <typename T>
+static void testQuantisedShapes(const std::string& format, const double tolerance) {
+    for (const Shape& shape : shapes()) {
+        testQuantised<64, T>(format, shape, tolerance);
+        testQuantised<128, T>(format, shape, tolerance);
     }
 }
 
@@ -223,7 +307,7 @@ static void testPeaked(const std::string& format, const float one, const double 
         std::fill_n(v.begin() + b * perHead, D, Format::from(0.f));
     }
     const double others = 4095.0 * std::exp(-8.0);
-    compare(format + ", one key 8 above 4095 others", gpuAttention<D, Format>(q, k, v, { BH, SEQ, SEQ, false }),
+    compare(format + ", one key 8 above 4095 others", gpuAttention<D, Format>(q, Plain<T>{ k }, Plain<T>{ v }, { BH, SEQ, SEQ, false }, nothing()),
             std::vector<double>(BH * perHead, one * others / (1.0 + others)), one * tolerance);
 }
 
@@ -284,6 +368,8 @@ static int runTests() {
     testPeaked<Bf16Format>("bf16", 1.f, 3e-3);
     testShapes<F16Format>("fp16", 4e-4);
     testPeaked<F16Format>("fp16", 1.f, 4e-4);
+    testQuantisedShapes<int8_t>("bf16 with int8 K and V", 3e-3);
+    testQuantisedShapes<e4m3>("bf16 with e4m3 K and V", 3e-3);
     testFp8<fp8Compiles()>(has.fp8);
 
     // the executor refuses a read that is not (batchHeads, seq, HEAD_DIM)

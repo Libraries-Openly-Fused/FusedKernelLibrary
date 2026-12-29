@@ -32,6 +32,10 @@
  * - Each tile has two barriers, split in signal and wait, and the work between the two does not touch the buffer that the
  *   others may still read: K is stored while the previous V is free, V while K is. The next K and V are read ahead into
  *   registers.
+ * - With KV_STAGING COPY_THEN_STAGE the lanes load 8 quantised bytes of ONE token and its value (TokenValue, see
+ *   TokenDequantStage), and the stage converts them once, before they go to shared memory. K is then the operand as it is; V
+ *   is transposed on the way: two neighbour tokens are paired in registers, and the pairs are stored where the lanes of the
+ *   second product find them.
  * - The fences are for the shared memory only: a fence on all the memory would wait for the K that is being read ahead. */
 
 #if defined(FK_HIP_BACKEND)
@@ -77,6 +81,26 @@ FK_DEVICE_STATIC void waitBarrier() {
     __builtin_amdgcn_s_barrier_wait(-1);
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
+// The value of the neighbour lane (0 and 1, 2 and 3, ...)
+FK_DEVICE_STATIC uint32_t neighbour(const uint32_t value) {
+    constexpr uint32_t LANES = 1u | 0u << 3 | 3u << 6 | 2u << 9 | 5u << 12 | 4u << 15 | 7u << 18 | 6u << 21;
+    return __builtin_amdgcn_mov_dpp8(value, LANES);
+}
+// Stores 16 tokens of 16 elements as an operand of the second product, whose lane l has element l % 16 of the 8 tokens of
+// its half. Each lane has 8 elements of one token (row: the token in the fragment; half: 0 or 8, its first element). Two
+// neighbour lanes exchange 4 elements, so that each has a pair of tokens in every word
+FK_DEVICE_STATIC void storeTransposed(uint4* fragment, const uint4& elements, const int row, const int half) {
+    const bool odd = row & 1;
+    const uint32_t own[2] = { odd ? elements.z : elements.x, odd ? elements.w : elements.y };
+    const uint32_t other[2] = { neighbour(odd ? elements.x : elements.z), neighbour(odd ? elements.y : elements.w) };
+    // the bytes 0 to 3 of a selector are those of the own word, 4 to 7 those of the other; the even token is the low half
+    const uint32_t low = odd ? 0x01000504u : 0x05040100u, high = odd ? 0x03020706u : 0x07060302u;
+    uint32_t* const to = reinterpret_cast<uint32_t*>(fragment + half + (odd ? 4 : 0) + (row & 8) * 2) + ((row & 7) >> 1);
+    to[0] = __builtin_amdgcn_perm(other[0], own[0], low);
+    to[4] = __builtin_amdgcn_perm(other[0], own[0], high);
+    to[8] = __builtin_amdgcn_perm(other[1], own[1], low);
+    to[12] = __builtin_amdgcn_perm(other[1], own[1], high);
+}
 // The value of the lane 16 lanes away
 FK_DEVICE_STATIC float otherHalf(const float value) {
     const uint32_t bits = __builtin_bit_cast(uint32_t, value);
@@ -116,14 +140,43 @@ public:
     static_assert(BLOCK_KV % MMA == 0, "BLOCK_KV must be a multiple of 16");
     static_assert(WAVE_FRAGMENTS >= 1 && FRAGMENTS_D * FRAGMENTS_KV % NUM_WARPS == 0,
                   "the waves must share the fragments of a K or V tile equally");
-    static_assert(Q_STAGING == AttentionStaging::COPY && KV_STAGING == AttentionStaging::COPY,
-                  "FlashAttentionMmaDPP<GPU_AMD>: only the COPY stagings are implemented");
+    static_assert(Q_STAGING == AttentionStaging::COPY && KV_STAGING != AttentionStaging::REGISTERS,
+                  "FlashAttentionMmaDPP<GPU_AMD>: Q_STAGING is COPY, and KV_STAGING COPY or COPY_THEN_STAGE");
+    // What the lanes load of K and V: the 8 elements of a fragment, or the 8 bytes that the stage takes and the value of
+    // their token, if the stage has one
+    static constexpr bool STAGE_KV = KV_STAGING == AttentionStaging::COPY_THEN_STAGE;
+    static constexpr int ELEMENT_KV_B = STAGE_KV ? 1 : ELEMENT_B;
+    using Loaded = std::conditional_t<STAGE_KV, uint2, Fragment>;
+    template <typename StageIOp>
+    struct Ahead {
+        using TokenValue = attention_mma_detail::TokenValueOf<StageIOp>;
+        static constexpr bool HAS_VALUE = STAGE_KV && TokenValue::BYTES != 0;
+        std::conditional_t<HAS_VALUE, typename TokenValue::type, NullType> values[WAVE_FRAGMENTS];
+        Loaded loaded[WAVE_FRAGMENTS];
+    };
 
 #if defined(FK_ATTENTION_GFX12)
 private:
     template <typename Product>
     FK_DEVICE_STATIC void product(const Product& op, const Fragment& a, const Fragment& b, Accumulators& c) {
         c = make_tuple(a, b, c) | op;
+    }
+
+    // The stage of 8 bytes of a token: its values as an operand fragment. INSIDE: the token is known to be in the sequence;
+    // one that is not has zero bytes and a value of zero bytes
+    template <bool INSIDE, typename StageIOp>
+    FK_DEVICE_STATIC Fragment staged(const StageIOp& stage, const Ahead<StageIOp>& ahead, const int i, const Point& at,
+                                     const int seqK) {
+        const bool inside = INSIDE || at.y < seqK;
+        const uint2 bytes = inside ? ahead.loaded[i] : make_<uint2>(0u, 0u);
+        const auto input = make_tuple(static_cast<uint64_t>(bytes.y) << 32 | bytes.x, at, inside);
+        if constexpr (Ahead<StageIOp>::HAS_VALUE) {
+            using Value = typename Ahead<StageIOp>::TokenValue::type;
+            const Value value = inside ? ahead.values[i] : Value{};
+            return StageIOp::Operation::exec(input, value);
+        } else {
+            return input | stage;
+        }
     }
 
     // The scores, the online softmax and the packed P of one strip and one KV tile, through the softmax IOps. EDGE: the tile
@@ -196,7 +249,7 @@ private:
 public:
 #endif
     FK_DEVICE_STATIC void exec(const FlashAttentionMmaDetails& details, const QIOp& qRead, const KIOp& kRead,
-                               const VIOp& vRead, const Stages&, const Products& products, const Softmax& softmax,
+                               const VIOp& vRead, const Stages& stages, const Products& products, const Softmax& softmax,
                                const OutputIOp& output) {
 #if defined(FK_ATTENTION_GFX12)
         using namespace attention_mma_detail;
@@ -212,10 +265,10 @@ public:
         // causal: the blocks with the most tiles first (as on NVIDIA)
         const int blockRow = (details.causal ? gridDim.x - 1 - blockIdx.x : blockIdx.x) * BLOCK_Q;
         const int waveRow = blockRow + wave * STRIPS * MMA;
-        constexpr int TOKEN_B = HEAD_DIM * ELEMENT_B;
+        constexpr int TOKEN_B = HEAD_DIM * ELEMENT_B, TOKEN_KV_B = HEAD_DIM * ELEMENT_KV_B;
         const uchar* qPlane = reinterpret_cast<const uchar*>(qRead.params.data) + (size_t)bh * details.seqQ * TOKEN_B;
-        const uchar* kPlane = reinterpret_cast<const uchar*>(kRead.params.data) + (size_t)bh * details.seqK * TOKEN_B;
-        const uchar* vPlane = reinterpret_cast<const uchar*>(vRead.params.data) + (size_t)bh * details.seqK * TOKEN_B;
+        const uchar* kPlane = reinterpret_cast<const uchar*>(kRead.params.data) + (size_t)bh * details.seqK * TOKEN_KV_B;
+        const uchar* vPlane = reinterpret_cast<const uchar*>(vRead.params.data) + (size_t)bh * details.seqK * TOKEN_KV_B;
 
         const auto start = NullType{} | get<SM::INIT>(softmax);
         Fragment q[STRIPS][FRAGMENTS_D];
@@ -237,29 +290,66 @@ public:
 
         // The fragments of a tile that this wave brings to shared memory: number i of the wave is fragment i * waves + wave
         const auto fragmentAt = [&](const int i) { return i * NUM_WARPS + wave; };
-        Fragment kNext[WAVE_FRAGMENTS], vNext[WAVE_FRAGMENTS];
+        const auto& kStage = get<FlashAttentionMmaStages::K>(stages);
+        const auto& vStage = get<FlashAttentionMmaStages::V>(stages);
+        Ahead<std::decay_t<decltype(kStage)>> kNext;
+        Ahead<std::decay_t<decltype(vStage)>> vNext;
+        // The 8 elements of row of fragment f that a lane loads or stages: the column of the first one, the key, the plane.
+        const auto pointOf = [&](const int tile, const int f) {
+            return Point{ f % FRAGMENTS_D * MMA + laneHalf, tile + f / FRAGMENTS_D * MMA + laneRow, bh };
+        };
         // A key past the sequence reads the last one: its score is outside the shape, its probability 0
-        const auto readK = [&](const int tile) {
+        const auto readRows = [&](auto& next, const uchar* plane, const auto& stage, const int tile) {
+            using Next = std::decay_t<decltype(next)>;
             #pragma unroll
             for (int i = 0; i < WAVE_FRAGMENTS; ++i) {
-                const int f = fragmentAt(i);
-                const uint32_t key = ::min(tile + f / FRAGMENTS_D * MMA + laneRow, details.seqK - 1);
-                kNext[i] = loadFragment<Fragment>(kPlane + (key * TOKEN_B + (f % FRAGMENTS_D * MMA + laneHalf) * ELEMENT_B));
+                Point at = pointOf(tile, fragmentAt(i));
+                at.y = ::min(at.y, details.seqK - 1);
+                next.loaded[i] = loadFragment<Loaded>(plane + ((uint32_t)at.y * TOKEN_KV_B + at.x * ELEMENT_KV_B));
+                if constexpr (Next::HAS_VALUE) {
+                    next.values[i] = *std::decay_t<decltype(stage)>::Operation::tokenValueAt(at, stage.params);
+                }
             }
         };
+        const auto readK = [&](const int tile) { readRows(kNext, kPlane, kStage, tile); };
         const auto readV = [&](const int tile) {
+            if constexpr (STAGE_KV) {
+                readRows(vNext, vPlane, vStage, tile);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < WAVE_FRAGMENTS; ++i) {
+                    const int f = fragmentAt(i);
+                    const uint32_t key = ::min(tile + f / FRAGMENTS_D * MMA + laneHalf + transposedRow<Fragment>(lane),
+                                               details.seqK - 1);
+                    vNext.loaded[i] = loadFragmentTransposed<Fragment>(
+                        vPlane + (key * TOKEN_B + (f % FRAGMENTS_D * MMA + transposedColumn<Fragment>(lane)) * ELEMENT_B));
+                }
+            }
+        };
+        const auto storeK = [&](const auto edge, const int tile) {
             #pragma unroll
             for (int i = 0; i < WAVE_FRAGMENTS; ++i) {
                 const int f = fragmentAt(i);
-                const uint32_t key = ::min(tile + f / FRAGMENTS_D * MMA + laneHalf +
-                                           transposedRow<Fragment>(lane), details.seqK - 1);
-                vNext[i] = loadFragmentTransposed<Fragment>(
-                    vPlane + (key * TOKEN_B + (f % FRAGMENTS_D * MMA + transposedColumn<Fragment>(lane)) * ELEMENT_B));
+                if constexpr (STAGE_KV) {
+                    kTile[f * WAVE + lane] =
+                        staged<!decltype(edge)::value>(kStage, kNext, i, pointOf(tile, f), details.seqK);
+                } else {
+                    kTile[f * WAVE + lane] = kNext.loaded[i];
+                }
             }
         };
-        const auto store = [&](Fragment* tile, const Fragment (&from)[WAVE_FRAGMENTS]) {
+        const auto storeV = [&](const auto edge, const int tile) {
             #pragma unroll
-            for (int i = 0; i < WAVE_FRAGMENTS; ++i) tile[fragmentAt(i) * WAVE + lane] = from[i];
+            for (int i = 0; i < WAVE_FRAGMENTS; ++i) {
+                const int f = fragmentAt(i);
+                if constexpr (STAGE_KV) {
+                    storeTransposed(vTile + f * WAVE,
+                                    staged<!decltype(edge)::value>(vStage, vNext, i, pointOf(tile, f), details.seqK),
+                                    laneRow, laneHalf);
+                } else {
+                    vTile[f * WAVE + lane] = vNext.loaded[i];
+                }
+            }
         };
 
         const int end = details.causal ? ::min(details.seqK, blockRow + BLOCK_Q) : details.seqK;
@@ -273,7 +363,7 @@ public:
         const auto computeTile = [&](const auto edge, const int tile) {
             constexpr bool EDGE = decltype(edge)::value;
             const bool compute = !EDGE || tile < waveEnd;
-            store(kTile, kNext);
+            storeK(edge, tile);
             signalBarrier();
             readV(tile);
             waitBarrier();
@@ -296,7 +386,7 @@ public:
             // the next K (after the last tile the first one again, and nobody uses it: without a branch the registers of
             // the read are free until here)
             readK(tile + BLOCK_KV < end ? tile + BLOCK_KV : 0);
-            store(vTile, vNext);
+            storeV(edge, tile);
             signalBarrier();
             Fragment p[STRIPS][FRAGMENTS_KV];
             if (compute) {

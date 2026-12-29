@@ -851,8 +851,23 @@ public:
     }
 };
 
-#if !defined(FK_HIP_BACKEND)
-#if __has_include(<cuda_fp8.h>)
+#if defined(FK_HIP_BACKEND)
+namespace attention_detail {
+// The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as floats
+template <bool UPPER>
+FK_HOST_DEVICE_STATIC float2 e4m3PairAsFloat(const uint32_t word) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    return make_<float2>(__builtin_amdgcn_cvt_f32_fp8(static_cast<int>(word), UPPER ? 2 : 0),
+                         __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(word), UPPER ? 3 : 1));
+#else
+    __hip_fp8_e4m3 first, second;
+    first.__x = static_cast<__hip_fp8_storage_t>(word >> (UPPER ? 16 : 0));
+    second.__x = static_cast<__hip_fp8_storage_t>(word >> (UPPER ? 24 : 8));
+    return make_<float2>(static_cast<float>(first), static_cast<float>(second));
+#endif
+}
+}  // namespace attention_detail
+#elif __has_include(<cuda_fp8.h>)
 namespace attention_detail {
 // The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as f16x2: one conversion instruction for the pair,
 // exact (every e4m3 value is an f16). A cast of each value emits the same instruction and uses one of its two results. The
@@ -888,7 +903,8 @@ struct TokenDequantStageParams {
 // The stage of a K or V tile staged as bytes (KV_STAGING COPY_THEN_STAGE): Tuple<the 8 bytes of 8 consecutive elements of
 // a token, the Point of the first one (x the column, y the token, z the plane), whether the token is inside the sequence>
 // -> the 8 values as bf16, in 4 bf16x2 words (uint4): float(byte as T) * the token's scale, rounded to nearest. A token
-// outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or __nv_fp8_e4m3.
+// outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or e4m3 (__nv_fp8_e4m3, or
+// __hip_fp8_e4m3 on the HIP back-end).
 //
 // A stage with a VALUE PER TOKEN, here the scale. Read from GPU memory at the moment of the conversion, it makes every tile
 // wait for the memory. A stage can let FlashAttentionMmaDPP copy it ahead, together with the bytes, by declaring:
@@ -930,7 +946,14 @@ private:
                 lo = static_cast<float>(b0) * sc;
                 hi = static_cast<float>(b1) * sc;
             } else {
-#if __has_include(<cuda_fp8.h>)
+#if defined(FK_HIP_BACKEND)
+                static_assert(std::is_same_v<T, e4m3>, "TokenDequantStage<T>: T is int8_t or e4m3");
+                const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
+                const float2 values = h % 2 == 0 ? attention_detail::e4m3PairAsFloat<false>(word)
+                                                 : attention_detail::e4m3PairAsFloat<true>(word);
+                lo = values.x * sc;
+                hi = values.y * sc;
+#elif __has_include(<cuda_fp8.h>)
                 static_assert(std::is_same_v<T, __nv_fp8_e4m3>, "TokenDequantStage<T>: T is int8_t or __nv_fp8_e4m3");
                 const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
                 const float2 values = __half22float2(h % 2 == 0 ? attention_detail::e4m3PairAsF16<false>(word)
@@ -941,14 +964,17 @@ private:
                 static_assert(std::is_same_v<T, int8_t>, "TokenDequantStage<T>: T is int8_t (no <cuda_fp8.h>)");
 #endif
             }
+#if defined(FK_HIP_BACKEND)
+            words[h] = attention_detail::toBf16x2(lo, hi);
+#else
             const __nv_bfloat162 pair = __float22bfloat162_rn(make_float2(lo, hi));
             memcpy(&words[h], &pair, sizeof(uint32_t));
+#endif
         }
-        return make_uint4(words[0], words[1], words[2], words[3]);
+        return make_<uint4>(words[0], words[1], words[2], words[3]);
     }
 };
 
-#endif // !defined(FK_HIP_BACKEND)
 #endif // defined(__NVCC__) || CLANG_HOST_DEVICE || defined(FK_HIP_BACKEND)
 
 } // namespace fk
