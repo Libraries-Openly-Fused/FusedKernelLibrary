@@ -130,6 +130,7 @@ static T* upload(const std::vector<T>& host) {
 // scale per token, which a stage inside the kernel converts to bf16
 template <typename T>
 struct Plain {
+    using Element = T;
     static constexpr AttentionStaging STAGING = AttentionStaging::COPY;
     std::vector<T> elements;
     T* data = nullptr;
@@ -139,6 +140,7 @@ struct Plain {
 };
 template <typename T>
 struct Quantised {
+    using Element = T;
     static constexpr AttentionStaging STAGING = AttentionStaging::COPY_THEN_STAGE;
     std::vector<T> elements;
     std::vector<float> scales;
@@ -165,8 +167,9 @@ static std::vector<float> gpuAttention(const std::vector<typename Format::Elemen
     const float scale = LOG2E / std::sqrt(static_cast<float>(HEAD_DIM));
     executeOperations<FlashAttentionMmaDPP<defaultParArch, HEAD_DIM, AttentionStaging::COPY, KV::STAGING>>(
         stream, FlashAttentionMmaDetails{ shape.bh, shape.seqQ, shape.seqK, shape.causal },
-        makeAttentionRead(dq, shape.bh, shape.seqQ, HEAD_DIM), makeAttentionRead(k.data, shape.bh, shape.seqK, HEAD_DIM),
-        makeAttentionRead(v.data, shape.bh, shape.seqK, HEAD_DIM),
+        makeAttentionRead<T>(dq, shape.bh, shape.seqQ, HEAD_DIM),
+        makeAttentionRead<typename KV::Element>(k.data, shape.bh, shape.seqK, HEAD_DIM),
+        makeAttentionRead<typename KV::Element>(v.data, shape.bh, shape.seqK, HEAD_DIM),
         make_tuple(NoStage{}, k.stage(shape.seqK), v.stage(shape.seqK)),
         make_tuple(Format::product(), Format::product()),
         make_tuple(AttentionInit::build(), KeepScore::build(), MaskOutsideScore::build(), FMax::build(),
