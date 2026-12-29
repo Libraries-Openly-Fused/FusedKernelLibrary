@@ -313,7 +313,8 @@ static void testQuantisedShapes(const std::string& format, const double toleranc
 
 // One key of 4096 has a score 8 above the others, and only the others have a value: the output is 4095 e^-8 / (1 + 4095
 // e^-8) everywhere. An FP8 product needs the probabilities scaled (e^-8 is less than the smallest e4m3 value), and has to
-// add 4095 small products without loss
+// add 4095 small products without loss: they are equal, 0.0859375 times the largest e4m3 value of v, 448, and their sum needs
+// 19 bits
 template <typename Format>
 static void testPeaked(const std::string& format, const float one, const double tolerance) {
     constexpr int D = 64, SEQ = 4096, BH = 4;
@@ -385,6 +386,40 @@ static Support support() {
 #endif
 }
 
+template <typename T, typename Word>
+__device__ T filledWith(const Word word) {
+    T value;
+    for (size_t i = 0; i < sizeof(T) / sizeof(Word); ++i) { reinterpret_cast<Word*>(&value)[i] = word; }
+    return value;
+}
+// A B + C of one FP8 product, minus C, where every element of A and of B is 1: the depth of the product (32 on CUDA, 16 on
+// HIP), if the sum loses nothing
+template <typename Product, typename A, typename B, typename C>
+__global__ void keptOfOnesKernel(const Tuple<A, B, C>*, const float c, float* const kept) {
+    constexpr uint ONES = 0x38383838u;   // four times 1 in e4m3
+    const auto d = Product::exec(make_tuple(filledWith<A>(ONES), filledWith<B>(ONES), filledWith<C>(c)));
+    kept[threadIdx.x] = reinterpret_cast<const float*>(&d)[0] - c;
+}
+// The significant bits that the sum of the FP8 product has on this GPU, measured: it loses a product of 1 when it is
+// 2^bits. An RTX 4090 has 14, see the comment of MmaM16N8K32E4m3
+template <typename Product>
+static int significantBitsOfSum() {
+    constexpr int LANES = 32;
+    float* const device = upload(std::vector<float>(LANES));
+    const auto keptOf = [&](const float c) {
+        std::vector<float> kept(LANES);
+        keptOfOnesKernel<Product><<<1, LANES>>>(static_cast<const typename Product::InputType*>(nullptr), c, device);
+        gpuErrchk(GPU(GetLastError)());
+        gpuErrchk(GPU(Memcpy)(kept.data(), device, LANES * sizeof(float), GPU(MemcpyDeviceToHost)));
+        return kept;
+    };
+    const std::vector<float> all = keptOf(0.f);
+    int bits = 0;
+    while (bits < 32 && keptOf(std::ldexp(1.f, bits)) == all) { ++bits; }
+    gpuErrchk(GPU(Free)(device));
+    return bits;
+}
+
 // The FP8 product of CUDA does not compile for an architecture older than sm_89
 constexpr bool fp8Compiles() {
 #if defined(__CUDA_ARCH_LIST__)
@@ -399,7 +434,13 @@ static void testFp8(const bool supported) {
     if constexpr (COMPILES) {
         if (supported) {
             testShapes<E4m3Format>("e4m3", 5e-2);
-            testPeaked<E4m3Format>("e4m3", 448.f, 1e-3);
+            const int bits = significantBitsOfSum<MmaE4m3>();
+            std::cout << "e4m3: the sum of the FP8 product has " << bits << " significant bits on this GPU" << std::endl;
+            if (bits >= 19) {
+                testPeaked<E4m3Format>("e4m3", 448.f, 1e-3);
+            } else {
+                std::cout << "e4m3, one key 8 above 4095 others: LEFT OUT on this GPU, its sum needs 19 bits" << std::endl;
+            }
             return;
         }
     }
