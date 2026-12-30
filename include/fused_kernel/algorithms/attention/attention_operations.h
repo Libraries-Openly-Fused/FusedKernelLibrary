@@ -603,7 +603,12 @@ public:
     FK_STATIC_STRUCT(Exp2Difference, SelfType)
     using Parent = UnaryOperation<Tuple<float, float>, float, Exp2Difference>;
     DECLARE_UNARY_PARENT
-    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+    FK_HOST_DEVICE_STATIC   // not constexpr: clang has no exp2 that is a constant expression
+#else
+    FK_HOST_DEVICE_FUSE
+#endif
+    OutputType exec(const InputType input) {
 #if defined(__CUDA_ARCH__)
         return ex2(get<0>(input) - get<1>(input));
 #elif defined(FK_HIP_BACKEND) && defined(__HIP_DEVICE_COMPILE__)
@@ -645,7 +650,12 @@ public:
     FK_STATIC_STRUCT(Exp2ScaledProbability, SelfType)
     using Parent = BinaryOperation<Tuple<float, float>, float, float, Exp2ScaledProbability>;
     DECLARE_BINARY_PARENT
-    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input, const ParamsType& scale) {
+#if defined(FK_HIP_BACKEND)
+    FK_HOST_DEVICE_STATIC   // not constexpr: clang has no exp2 that is a constant expression
+#else
+    FK_HOST_DEVICE_FUSE
+#endif
+    OutputType exec(const InputType input, const ParamsType& scale) {
         const float x = fmaf(get<0>(input), scale, -get<1>(input));
 #if defined(__CUDA_ARCH__)
         return ex2(x);
