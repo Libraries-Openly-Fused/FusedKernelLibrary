@@ -381,7 +381,10 @@ __device__ __forceinline__ uint32_t countInBlock(const uint32_t at) {
 __device__ __forceinline__ uint32_t countInCluster(const uint32_t at) {
     uint32_t first, before;
     asm volatile("mapa.shared::cluster.u32 %0, %1, 0;" : "=r"(first) : "r"(at));   // at, in the first block of the cluster
-    asm volatile("atom.acq_rel.cluster.shared::cluster.add.u32 %0, [%1], 1;" : "=r"(before) : "r"(first) : "memory");
+    // The order is needed for shared memory only. Fences for all memory (acq_rel.cluster) would wait for the L2
+    asm volatile("fence.release.sync_restrict::shared::cta.cluster;" ::: "memory");
+    asm volatile("atom.relaxed.cluster.shared::cluster.add.u32 %0, [%1], 1;" : "=r"(before) : "r"(first) : "memory");
+    asm volatile("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");   // for the load
     return before;
 }
 // All the threads of the cluster; the barriers that they have initialised are ready for the loads of any block
@@ -390,6 +393,10 @@ __device__ __forceinline__ void clusterBarrier() {
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
+// The same barrier in two halves: this thread has all the loads that other blocks can have started for it; and, before it ends,
+// all the threads of the cluster have theirs. So no block ends while a load that it started is on the way to another one
+__device__ __forceinline__ void arriveInCluster() { asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory"); }
+__device__ __forceinline__ void waitForCluster() { asm volatile("barrier.cluster.wait.aligned;" ::: "memory"); }
 // What this thread stored in shared memory can be read by the products after a barrier: they read through the async proxy
 __device__ __forceinline__ void fenceStoresForProducts() {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -977,7 +984,8 @@ public:
      *             c. the softmax of tile i + 1, while P V runs. DEPTH 32: a part of V of tile i + 1 is turned too
      *             d. wait for the second group; V of tile i is free
      *             e. the output rescaled, if a maximum changed; P of tile i + 1 packed
-     *   end       P V of the last tile; the output normalised and written */
+     *   end       P V of the last tile; the output normalised and written. A block of a cluster ends when the other one has all
+     *             its tiles too */
     static __device__ void exec(const FlashAttentionWgmmaKernelDetails& details, const QIOp&, const KIOp&, const VIOp&,
                                 const Stages&, const Products& products, const Softmax& softmax, const OutputIOp& output) {
 #if defined(__CUDA_ARCH__)
@@ -1048,6 +1056,7 @@ public:
         }
 
         waitForV(shared, tiles - 1);
+        if constexpr (CLUSTER > 1) arriveInCluster();
         machine.registers(p);
         machine.registers(o);
         machine.fence();
@@ -1057,6 +1066,7 @@ public:
         machine.registers(o);
         machine.registers(p);
         writeOutput(o, rows, attention, softmax, output, firstRowOfWarp);
+        if constexpr (CLUSTER > 1) waitForCluster();
     }
 };
 
