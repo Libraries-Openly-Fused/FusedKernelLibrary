@@ -50,7 +50,7 @@
  * CLUSTER: 1, or 2 for clusters of two blocks, neighbours in the queries of one head. The tiles of K and V that both need
  * are loaded once and written to the shared memory of both (multicast).
  *
- * The tiles have 128 keys, and 128 rows of Q with HEAD_DIM 128 or 192 with HEAD_DIM 64 (flashAttentionWgmmaRows). The full
+ * The tiles have 128 keys and 128 rows of Q, or 192 rows with HEAD_DIM 64 and no stages (flashAttentionWgmmaRows). The full
  * type can name others, for a GPU with less shared memory: TILE_ROWS 64, 128 or 192, TILE_KEYS 64 or 128. */
 
 #include <fused_kernel/algorithms/attention/attention_operations.h>
@@ -577,9 +577,11 @@ inline constexpr bool reportIOps =
 // ---- The DPP -----------------------------------------------------------------------------------------------------------
 
 /* The rows of a tile of Q in a call that does not say them (TILE_ROWS), 64 for every warpgroup. The registers of an SM decide
- * them: two warpgroups can have 255 registers per thread, three of them 168. The output of a thread needs HEAD_DIM / 2. */
-FK_HOST_DEVICE_CNST int flashAttentionWgmmaRows(const int headDim) {
-    return headDim == 64 ? 192 : 128;
+ * them: two warpgroups can have 255 registers per thread, three of them 168. The output of a thread needs HEAD_DIM / 2. With
+ * HEAD_DIM 64 the kernels need 153 to 168 of them; with stages for K and V (stageKV) up to 211, it depends on the rest of the
+ * translation unit (nvcc 13.4, sm_90a). */
+FK_HOST_DEVICE_CNST int flashAttentionWgmmaRows(const int headDim, const bool stageKV = false) {
+    return headDim == 64 && !stageKV ? 192 : 128;
 }
 
 // Without the IOp types (void) this is the short type: its executor takes them from the arguments
@@ -607,7 +609,10 @@ public:
 
     static constexpr int DEPTH = attention_wgmma_detail::ProductsCheck<Products>::DEPTH;
     static constexpr int GROUP_ROWS = 64, WARP_ROWS = 16;      // the rows of a warpgroup and of a warp
-    static constexpr int TILE_Q = TILE_ROWS != 0 ? TILE_ROWS : flashAttentionWgmmaRows(HEAD_DIM);
+    template <size_t OPERAND>
+    using StageOf = attention_mma_detail::ElementOf<OPERAND, Stages>;
+    static constexpr bool STAGE_KV = !std::is_same_v<StageOf<FlashAttentionMmaStages::K>, NoStage>;   // see "What the threads do"
+    static constexpr int TILE_Q = TILE_ROWS != 0 ? TILE_ROWS : flashAttentionWgmmaRows(HEAD_DIM, STAGE_KV);
     static constexpr int TILE_KV = TILE_KEYS;
     static constexpr int WARPS = TILE_Q / WARP_ROWS, THREADS = WARPS * 32;
     static constexpr int CLUSTER_BLOCKS = CLUSTER;
@@ -616,9 +621,6 @@ public:
     // - TURN_V, elements of 1 byte: a product cannot take V as it is (its columns side by side), so the threads turn it
     // - STAGE_KV: K and V are stored in 1 byte per element, and their stages convert them to the 2 bytes of the products
     static constexpr bool TURN_V = DEPTH == 32;
-    template <size_t OPERAND>
-    using StageOf = attention_mma_detail::ElementOf<OPERAND, Stages>;
-    static constexpr bool STAGE_KV = !std::is_same_v<StageOf<FlashAttentionMmaStages::K>, NoStage>;
 
     // Shared memory: the tile of Q; LOADS buffers for the loads of K, and of V; two buffers for the prepared tiles, of V with
     // TURN_V, of K and of V with STAGE_KV; with STAGE_KV two buffers for the values per token of the stages (TokenValue, see
@@ -1299,6 +1301,13 @@ public:
             const dim3 grid(blocks, details.batchHeads, 1);
             const dim3 block(Kernel::THREADS, 1, 1);
             attention_mma_detail::setDynamicSharedMemory<Kernel>(typename Kernel::KernelArguments{});
+            // Once per kernel: the registers of the compiler decide it, and an epilogue can add some
+            static const bool fits = attention_mma_detail::blocksPerMultiprocessor<Kernel>(typename Kernel::KernelArguments{}) > 0;
+            if (!fits) {
+                throw std::runtime_error("FlashAttentionWgmmaDPP: no block of this kernel fits on a multiprocessor of this GPU: it "
+                                         "needs too many registers or too much shared memory. Name the full type with a smaller "
+                                         "TILE_ROWS or TILE_KEYS");
+            }
             if constexpr (CLUSTER == 1) {
                 launchDPP_Kernel<Kernel><<<grid, block, Kernel::SMEM_BYTES, stream.getCUDAStream()>>>(
                     kernelDetails, q, k, v, stages, products, softmax, output);

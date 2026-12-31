@@ -325,12 +325,12 @@ auto affine() { return Mul<float>::build(1.5f).then(Add<float>::build(-0.25f)); 
 template <int HEAD_DIM, typename Format>
 constexpr int KEYS = 128;
 template <int HEAD_DIM, typename Format>
-constexpr int ROWS = flashAttentionWgmmaRows(HEAD_DIM);
+constexpr int ROWS = flashAttentionWgmmaRows(HEAD_DIM, STAGED<Format>);
 #else
 template <int HEAD_DIM, typename Format>
 constexpr int KEYS = HEAD_DIM == 128 || STAGED<Format> ? 64 : 128;
 template <int HEAD_DIM, typename Format>
-constexpr int ROWS = HEAD_DIM == 128 && STAGED<Format> ? 64 : flashAttentionWgmmaRows(HEAD_DIM);
+constexpr int ROWS = HEAD_DIM == 128 && STAGED<Format> ? 64 : flashAttentionWgmmaRows(HEAD_DIM, STAGED<Format>);
 #endif
 
 // A call with the stand-in of the products, complete at once or late. mistakes: what its waits have found
