@@ -314,9 +314,23 @@ __device__ __forceinline__ void arriveAt(const uint32_t barrier) {
 // Until the phase number phase (0, 1, ...) of the barrier is complete. Every thread waits for a phase before the arrivals of
 // the next one: it knows a phase only by its parity. OTHER_BLOCKS: a thread of another block can have started the load, so the
 // wait acquires at the scope of the cluster, for shared memory only (the PTX ISA has this pair as the example of 9.7.15.4)
+//
+// FK_WGMMA_WAIT_CYCLES (for tests only): a wait that takes longer gives up, notes itself in *abandonedWait (the first one of
+// all the threads) and goes on, so that a kernel that would hang ends, with a wrong output or an error, and the test can say
+// where it hung. The test gives the address, of host memory: that can be read after an error of the GPU too
+#if defined(FK_WGMMA_WAIT_CYCLES)
+struct AbandonedWait {
+    uint32_t happened, blockX, blockY, thread, barrier, phase;
+};
+static __device__ AbandonedWait* abandonedWait = nullptr;
+static __device__ uint32_t abandonedWaits = 0;
+#endif
 template <bool OTHER_BLOCKS = false>
 __device__ __forceinline__ void waitFor(const uint32_t barrier, const int phase) {
     uint32_t complete;
+#if defined(FK_WGMMA_WAIT_CYCLES)
+    const long long begin = clock64();
+#endif
     do {
         if constexpr (OTHER_BLOCKS) {
             asm volatile("{\n"
@@ -333,6 +347,14 @@ __device__ __forceinline__ void waitFor(const uint32_t barrier, const int phase)
                          "}"
                          : "=r"(complete) : "r"(barrier), "r"(phase & 1) : "memory");
         }
+#if defined(FK_WGMMA_WAIT_CYCLES)
+        if (complete == 0 && clock64() - begin > FK_WGMMA_WAIT_CYCLES) {
+            if (abandonedWait != nullptr && atomicAdd(&abandonedWaits, 1u) == 0u) {
+                *abandonedWait = { 1u, blockIdx.x, blockIdx.y, threadIdx.x, barrier & 0x3ffff, static_cast<uint32_t>(phase) };
+            }
+            break;
+        }
+#endif
     } while (complete == 0);
     if constexpr (OTHER_BLOCKS) asm volatile("fence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
 }

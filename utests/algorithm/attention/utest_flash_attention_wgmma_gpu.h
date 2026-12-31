@@ -15,6 +15,13 @@
 #define __ONLY_CU__ // This file is only generated and compiled with nvcc, not with the host compiler
 #include <tests/main.h>
 
+// A wait of a thread that takes longer gives up: the kernel ends, and the test says it. 2 seconds on an H200; more for the GPUs
+// on which a load to another block takes 60 ms
+#if defined(FKL_TEST_WGMMA)
+#define FK_WGMMA_WAIT_CYCLES 4000000000ll
+#else
+#define FK_WGMMA_WAIT_CYCLES 60000000000ll
+#endif
 #include <fused_kernel/core/execution_model/executors.h>
 #include <fused_kernel/algorithms/basic_ops/arithmetic.h>
 #include <fused_kernel/algorithms/basic_ops/memory_operations.h>
@@ -22,12 +29,15 @@
 #include <fused_kernel/algorithms/attention/flash_attention_wgmma.h>
 
 #include "utest_flash_attention_wgmma_common.h"
+#include "utest_flash_attention_wgmma_trace_common.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <iostream>
 #include <random>
 #include <string>
@@ -45,8 +55,21 @@
  * With FKL_TEST_WGMMA defined, in a build for sm_90a, the same calls are also made with the real products, WgmmaBf16 and
  * WgmmaE4m3.
  *
+ * The first part of the test (testSteps) says where a kernel goes wrong, for the first run on a new GPU. It executes four
+ * forms of the same call, each with one thing more than the one before:
+ *   1. the stand-in, complete at once           the loads, the barriers, the tiles in shared memory, the softmax, the output
+ *   2. the stand-in, late                       the order of the work
+ *   3. the real products, each group awaited    the instruction: descriptors, fragments
+ *   4. the real products as in a user's call    several groups of products at the same time
+ * and compares every step of every thread with exact numbers (utest_flash_attention_wgmma_trace_common.h). A wait that never
+ * ends gives up after a while, and the test says which one. After an error of the GPU the process cannot go on: the parts of
+ * the test can be executed one by one with FKL_TEST_ONLY in the environment, for example "steps", "shapes, e4m3" or
+ * "steps, bf16, HEAD_DIM 64".
+ *
  * References: the attention in double precision, and FlashAttentionMmaDPP with the same tiles of keys. The second one makes the
  * same operations in the same order, so the stand-in has to give the same bits. The real products may add in another order.
+ * With e4m3 they also keep fewer bits of a sum (about 14 on Hopper) than the products of the second one, which the compiler
+ * makes of half-precision products for compute capability 9.0.
  *
  * A GPU that is not of compute capability 9.0 can take 60 ms for a load to another block (measured on an RTX 5050). There the
  * longest calls are not made in clusters, unless the environment has FKL_TEST_ALL_CLUSTERS. */
@@ -61,6 +84,12 @@ int failures = 0;
 void check(const std::string& name, const bool ok, const std::string& detail) {
     std::cout << (ok ? "ok   " : "FAIL ") << name << ": " << detail << std::endl;
     failures += ok ? 0 : 1;
+}
+
+// Whether FKL_TEST_ONLY, a piece of text, is in the name of a part of the test
+bool wanted(const std::string& part) {
+    const char* const only = std::getenv("FKL_TEST_ONLY");
+    return only == nullptr || part.find(only) != std::string::npos;
 }
 
 struct Bf16Format {
@@ -222,11 +251,11 @@ std::vector<float> attention(const Inputs<Format>& in, const Products& products,
 }
 
 struct Difference {
-    double largest = 0.0;
+    double largest = 0.0, mean = 0.0;
     size_t notWritten = 0, writtenAfter = 0;
     bool within(const double tolerance) const { return largest <= tolerance && notWritten == 0 && writtenAfter == 0; }
     std::string text() const {
-        return "largest difference " + std::to_string(largest) + ", " + std::to_string(notWritten) +
+        return "largest difference " + std::to_string(largest) + ", mean " + std::to_string(mean) + ", " + std::to_string(notWritten) +
                " elements not written or NaN, " + std::to_string(writtenAfter) + " written after the end";
     }
 };
@@ -235,8 +264,13 @@ Difference compare(const std::vector<float>& got, const std::vector<Reference>& 
     Difference d;
     const size_t n = got.size() - GUARD;
     for (size_t i = 0; i < n; ++i) {
-        if (std::isnan(got[i])) ++d.notWritten;
-        else d.largest = std::max(d.largest, std::abs(static_cast<double>(got[i]) - static_cast<double>(expected[i])));
+        if (std::isnan(got[i])) {
+            ++d.notWritten;
+            continue;
+        }
+        const double difference = std::abs(static_cast<double>(got[i]) - static_cast<double>(expected[i]));
+        d.largest = std::max(d.largest, difference);
+        d.mean += difference / static_cast<double>(n);
     }
     for (size_t i = n; i < got.size(); ++i) d.writtenAfter += std::isnan(got[i]) ? 0 : 1;
     return d;
@@ -277,8 +311,8 @@ void testShape(const Inputs<Format>& in, const std::vector<double>& exact, const
         const Difference toExact = exact.empty() ? toMma : compare(got, exact);
         check(name + ", " + how,
               toExact.within(Format::TOLERANCE) && toMma.within(toleranceToMma) && mistakes == 0,
-              toExact.text() + "; to FlashAttentionMmaDPP " + std::to_string(toMma.largest) + "; " + std::to_string(mistakes) +
-              " mistakes");
+              toExact.text() + "; to FlashAttentionMmaDPP " + std::to_string(toMma.largest) + ", mean " +
+              std::to_string(toMma.mean) + "; " + std::to_string(mistakes) + " mistakes");
     };
     uint32_t mistakes = 0;
     if (!slow) {
@@ -303,6 +337,7 @@ void testShape(const Inputs<Format>& in, const std::vector<double>& exact, const
 
 template <int HEAD_DIM, typename Format>
 void testShapes(const std::vector<Shape>& shapes, const bool nativeClusters) {
+    if (!wanted(std::string("shapes, ") + Format::NAME + ", HEAD_DIM " + std::to_string(HEAD_DIM))) return;
     for (const Shape& shape : shapes) {
         const Inputs<Format> in(shape, HEAD_DIM);
         const auto mmaProducts = make_tuple(Format::mma(), Format::mma());
@@ -340,6 +375,118 @@ const std::vector<Shape>& shapes() {
     return all;
 }
 
+// ---- Where a kernel goes wrong
+
+// Memory of the host that the GPU can write. It can be read after an error of the GPU
+template <typename T>
+struct HostBuffer {
+    T* data = nullptr;
+    size_t n;
+    HostBuffer(const size_t count, const int byte) : n(count) {
+        gpuErrchk(cudaHostAlloc(reinterpret_cast<void**>(&data), n * sizeof(T), cudaHostAllocMapped));
+        std::memset(data, byte, n * sizeof(T));
+    }
+    HostBuffer(const HostBuffer&) = delete;
+    HostBuffer& operator=(const HostBuffer&) = delete;
+    ~HostBuffer() { cudaFreeHost(data); }
+};
+
+// A wait of the last kernel that gave up, or nothing
+attention_wgmma_detail::AbandonedWait*& noteOfWaits() {
+    static attention_wgmma_detail::AbandonedWait* note = nullptr;
+    return note;
+}
+void watchTheWaits() {
+    auto*& note = noteOfWaits();
+    gpuErrchk(cudaHostAlloc(reinterpret_cast<void**>(&note), sizeof(*note), cudaHostAllocMapped));
+    std::memset(note, 0, sizeof(*note));
+    gpuErrchk(cudaMemcpyToSymbol(attention_wgmma_detail::abandonedWait, &note, sizeof(note)));
+}
+std::string abandoned() {
+    if (noteOfWaits() == nullptr || noteOfWaits()->happened == 0) return "";
+    const attention_wgmma_detail::AbandonedWait wait = *noteOfWaits();
+    std::memset(noteOfWaits(), 0, sizeof(wait));
+    const uint32_t none = 0;
+    cudaMemcpyToSymbol(attention_wgmma_detail::abandonedWaits, &none, sizeof(none));   // an error of the GPU does not matter here
+    static const char* const NAMES[] = { "the load of Q", "the load of K, even tiles", "the load of K, odd tiles",
+                                         "the load of V, even tiles", "the load of V, odd tiles", "V turned, even tiles",
+                                         "V turned, odd tiles", "the buffer for V turned is free, even tiles",
+                                         "the buffer for V turned is free, odd tiles" };
+    const uint32_t index = wait.barrier % 1024 / 8;   // the barriers come after the tiles, at a multiple of 1024 bytes
+    return "a wait gave up: block (" + std::to_string(wait.blockX) + ", " + std::to_string(wait.blockY) + "), thread " +
+           std::to_string(wait.thread) + ", for the phase " + std::to_string(wait.phase) + " of the barrier of " +
+           (index < 9 ? NAMES[index] : "the address " + std::to_string(wait.barrier));
+}
+
+// One form of a call: executes it, compares the output, and if it is wrong, or always, goes through the steps
+template <int HEAD_DIM, int CLUSTER, int TILE_KEYS, bool SERIAL, typename Format, typename BaseIOp>
+bool stepsOf(const std::string& name, const Inputs<Format>& in, const std::vector<double>& exact, const BaseIOp& base,
+             const bool always) {
+    using Traced = wgmma_trace::Product<BaseIOp, SERIAL>;
+    const Shape s = in.shape;
+    const wgmma_trace::Call call{ HEAD_DIM, s.bh, s.seqQ, s.seqK, s.causal, in.values, flashAttentionWgmmaRows(HEAD_DIM),
+                                  TILE_KEYS, CLUSTER, sizeof(typename Format::Element) == 1 };
+    const HostBuffer<uint32_t> words(static_cast<size_t>(s.bh) * call.blocks() * call.threads() * call.events() * wgmma_trace::WORDS, 0xff);
+    const auto product = Traced::build(wgmma_trace::Params<BaseIOp>{ base, { words.data, call.events() } });
+    std::vector<float> got;
+    try {
+        got = attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS>, HEAD_DIM>(in, make_tuple(product, product), nothing());
+    } catch (const std::exception& e) {
+        const std::string waits = abandoned();
+        check(name, false, std::string(e.what()) + (waits.empty() ? "" : ". " + waits));
+        wgmma_trace::explain(name, call, words.data);
+        std::cout << "The GPU cannot be used any more in this process: the rest of the test is left out. FKL_TEST_ONLY chooses parts"
+                  << std::endl;
+        std::cout.flush();
+        std::_Exit(1);
+    }
+    const Difference d = compare(got, exact);
+    const std::string waits = abandoned();
+    const bool ok = d.within(Format::TOLERANCE) && waits.empty();
+    std::string first;
+    for (size_t i = 0; i + GUARD < got.size() && first.empty(); ++i) {
+        if (!(std::abs(got[i] - exact[i]) <= Format::TOLERANCE)) {
+            const size_t row = i / HEAD_DIM;
+            first = ". First wrong value: head " + std::to_string(row / s.seqQ) + ", query " + std::to_string(row % s.seqQ) +
+                    ", column " + std::to_string(i % HEAD_DIM) + ": got " + std::to_string(got[i]) + ", exact " + std::to_string(exact[i]);
+        }
+    }
+    check(name, ok, d.text() + first + (waits.empty() ? "" : ". " + waits));
+    if (!ok || always) wgmma_trace::explain(name, call, words.data);
+    return ok;
+}
+
+template <int HEAD_DIM, int CLUSTER, typename Format>
+void testStepsOf(const Shape& shape, const bool always) {
+    constexpr int TILE_KEYS = KEYS<HEAD_DIM, Format>;
+    const Inputs<Format> in(shape, HEAD_DIM);
+    const std::vector<double> exact = reference(in);
+    const std::string name = std::string(Format::NAME) + ", HEAD_DIM " + std::to_string(HEAD_DIM) + ", " + nameOf(shape) +
+                             (CLUSTER == 1 ? "" : ", clusters of 2");
+    using StandIn = wgmma_standin::Product<typename Format::Element>;
+    const Buffer<uint32_t> count(1, 0);
+    const int rows = flashAttentionWgmmaRows(HEAD_DIM);
+    const Buffer<wgmma_standin::Pending> pending(static_cast<size_t>(shape.seqQ / rows + 2) * shape.bh * rows * 2, 0);
+    using wgmma_standin::Memory;
+    using wgmma_standin::Mistake;
+    stepsOf<HEAD_DIM, CLUSTER, TILE_KEYS, false>(name + ", 1. stand-in at once", in, exact,
+                                                 StandIn::build(Memory{ nullptr, count.data, Mistake::NONE }), always);
+    stepsOf<HEAD_DIM, CLUSTER, TILE_KEYS, false>(name + ", 2. stand-in late", in, exact,
+                                                 StandIn::build(Memory{ pending.data, count.data, Mistake::NONE }), false);
+#if defined(FKL_TEST_WGMMA)
+    stepsOf<HEAD_DIM, CLUSTER, TILE_KEYS, true>(name + ", 3. real products, each group awaited", in, exact, Format::Real::build(), false);
+    stepsOf<HEAD_DIM, CLUSTER, TILE_KEYS, false>(name + ", 4. real products", in, exact, Format::Real::build(), always);
+#endif
+}
+template <int HEAD_DIM, typename Format>
+void testSteps() {
+    if (!wanted(std::string("steps, ") + Format::NAME + ", HEAD_DIM " + std::to_string(HEAD_DIM))) return;
+    testStepsOf<HEAD_DIM, 1, Format>({ 1, 200, 300, false }, true);     // two blocks of Q, the last one not full
+    testStepsOf<HEAD_DIM, 1, Format>({ 2, 500, 500, true }, false);
+    testStepsOf<HEAD_DIM, 2, Format>({ 2, 500, 500, false }, false);
+    testStepsOf<HEAD_DIM, 2, Format>({ 2, 500, 500, true }, false);
+}
+
 // The stand-in finds a wrong descriptor: with every mistake in the reading the difference is ten times the one without
 template <int HEAD_DIM, typename Format>
 void testMistake(const std::string& what, const wgmma_standin::Mistake mistake) {
@@ -355,6 +502,7 @@ void testMistake(const std::string& what, const wgmma_standin::Mistake mistake) 
 }
 template <bool COMPILES>
 void testMistakes() {
+    if (!wanted("mistakes")) return;
     using wgmma_standin::Mistake;
     testMistake<128, Bf16Format>("a matrix without swizzle", Mistake::NO_SWIZZLE);
     testMistake<64, E4m3Format>("a matrix without swizzle", Mistake::NO_SWIZZLE);
@@ -381,6 +529,11 @@ int runTests() {
     gpuErrchk(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     if constexpr (COMPILES) {
         if (major >= 9) {
+            watchTheWaits();
+            testSteps<64, Bf16Format>();
+            testSteps<128, Bf16Format>();
+            testSteps<64, E4m3Format>();
+            testSteps<128, E4m3Format>();
             testShapes<64, Bf16Format>(shapes(), major == 9);
             testShapes<128, Bf16Format>(shapes(), major == 9);
             testShapes<64, E4m3Format>(shapes(), major == 9);

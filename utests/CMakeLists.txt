@@ -41,3 +41,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/core/execution_model/utest_reduce_d
 
  
 
+# In a build for the tensor cores of Hopper the test of FlashAttentionWgmmaDPP also executes the real products
+if (TARGET utest_flash_attention_wgmma_gpu_cu AND "${CUDA_ARCH}" STREQUAL "90a")
+    target_compile_definitions(utest_flash_attention_wgmma_gpu_cu PRIVATE FKL_TEST_WGMMA)
+endif()
