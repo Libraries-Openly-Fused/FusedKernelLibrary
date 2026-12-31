@@ -450,6 +450,8 @@ public:
     }
     __device__ void clusterBarrier() {
         asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+        // for the loads after it that arrive at an mbarrier of another block: the example of 9.7.15.4 in the PTX ISA
+        asm volatile("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
     }
 #else   // never executed: the checks that need them are left out
     __device__ int rank() const { return 0; }
