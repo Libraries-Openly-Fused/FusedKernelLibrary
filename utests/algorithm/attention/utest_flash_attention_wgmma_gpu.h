@@ -280,9 +280,16 @@ Difference compare(const std::vector<float>& got, const std::vector<Reference>& 
 auto nothing() { return Mul<float>::build(1.f); }
 auto affine() { return Mul<float>::build(1.5f).then(Add<float>::build(-0.25f)); }
 
-// The tiles of a GPU with 99 KB of shared memory for a block: the ones of the short type where they fit, 64 keys if not
+// The keys of a tile in this test. In a build for the real products they are the ones of the short type, so that the kernels
+// of the test are the ones that a program executes. For the other GPUs, which can have only 99 KB of shared memory for a
+// block, they are 64 where 128 do not fit
+#if defined(FKL_TEST_WGMMA)
+template <int HEAD_DIM, typename Format>
+constexpr int KEYS = 128;
+#else
 template <int HEAD_DIM, typename Format>
 constexpr int KEYS = HEAD_DIM == 128 ? 64 : 128;
+#endif
 
 // A call with the stand-in of the products, complete at once or late. mistakes: what its waits have found
 template <int HEAD_DIM, int CLUSTER, int TILE_KEYS, typename Format, typename Epilogue>
@@ -328,10 +335,7 @@ void testShape(const Inputs<Format>& in, const std::vector<double>& exact, const
 #if defined(FKL_TEST_WGMMA)
     using Real = typename Format::Real;
     const auto products = make_tuple(Real::build(), Real::build());
-    report("real products", attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS>, HEAD_DIM>(in, products, nothing()), 0,
-           Format::TOLERANCE);
-    report("real products, tiles of the short type",
-           attention<ShortWgmma<HEAD_DIM, CLUSTER>, HEAD_DIM>(in, products, nothing()), 0, Format::TOLERANCE);
+    report("real products", attention<ShortWgmma<HEAD_DIM, CLUSTER>, HEAD_DIM>(in, products, nothing()), 0, Format::TOLERANCE);
 #endif
 }
 

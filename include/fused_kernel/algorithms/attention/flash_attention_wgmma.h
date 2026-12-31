@@ -317,7 +317,11 @@ __device__ __forceinline__ void arriveAt(const uint32_t barrier) {
 //
 // FK_WGMMA_WAIT_CYCLES (for tests only): a wait that takes longer gives up, notes itself in *abandonedWait (the first one of
 // all the threads) and goes on, so that a kernel that would hang ends, with a wrong output or an error, and the test can say
-// where it hung. The test gives the address, of host memory: that can be read after an error of the GPU too
+// where it hung. The test gives the address, of host memory: that can be read after an error of the GPU too. No program that is
+// timed can define it: it would be another kernel, and the build of a benchmark (ENABLE_BENCHMARK) stops here
+#if defined(FK_WGMMA_WAIT_CYCLES) && defined(ENABLE_BENCHMARK)
+#error "FK_WGMMA_WAIT_CYCLES is only for tests: a program that is timed must not define it"
+#endif
 #if defined(FK_WGMMA_WAIT_CYCLES)
 struct AbandonedWait {
     uint32_t happened, blockX, blockY, thread, barrier, phase;

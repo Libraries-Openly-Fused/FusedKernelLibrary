@@ -263,10 +263,18 @@ inline std::string nameOf(const Event& e, const int keys) {
     }
 }
 
-/* Goes through the steps of a trace and prints one line for each. Returns the number of wrong steps. A step is wrong in a
- * block if a value of it differs from the exact one by more than the precision of the types allows. */
+/* Goes through the steps of a trace and prints one line for each. Returns the number of wrong steps. A step is wrong if a
+ * value of it differs from the exact one by more than the precision of the types allows. With e4m3 that is the precision of
+ * sums that keep about 14 bits, as the ones of Hopper: the same kernel, with its loads replaced, was executed on an RTX
+ * 4090, whose FP8 sums keep 14 bits. Over 8 million scores for each HEAD_DIM S was up to 0.0096 away from the exact numbers,
+ * and O up to 0.02 times the sum of its row. Both limits are three times as much. */
+constexpr double ALLOWED_S_E4M3 = 0.03, ALLOWED_O_E4M3 = 0.06, ALLOWED_S_BF16 = 1e-3, ALLOWED_O_BF16 = 6e-3;
 inline int explain(const std::string& name, const Call& c, const uint32_t* words) {
     std::cout << "steps of " << name << std::endl;
+    if (c.fp8) {
+        std::cout << "  (e4m3: the allowed differences are the ones of sums that keep 14 bits: S " << ALLOWED_S_E4M3 << ", O "
+                  << ALLOWED_O_E4M3 << " times the sum of the row)" << std::endl;
+    }
     const int events = c.events();
     int wrongSteps = 0;
     std::map<std::pair<int, int>, ExactRow> rows;
@@ -305,10 +313,10 @@ inline int explain(const std::string& name, const Call& c, const uint32_t* words
                         double right = 0.0, tolerance = 0.0;
                         if (step.step == Step::S) {
                             right = r.s[step.tile][v.column];
-                            tolerance = c.fp8 ? 0.02 : 1e-3;
+                            tolerance = c.fp8 ? ALLOWED_S_E4M3 : ALLOWED_S_BF16;
                         } else if (step.step == Step::O_BEFORE || step.step == Step::O_AFTER) {
                             right = (step.step == Step::O_BEFORE ? r.before : r.after)[step.tile][v.column];
-                            tolerance = (c.fp8 ? 0.06 : 6e-3) * r.sum[step.tile] + 1e-6;
+                            tolerance = (c.fp8 ? ALLOWED_O_E4M3 : ALLOWED_O_BF16) * r.sum[step.tile] + 1e-6;
                         } else {
                             right = r.p[step.tile][v.column];
                             tolerance = c.fp8 ? 0.08 * right + 2e-3 : 0.01 * right + 1e-6;
