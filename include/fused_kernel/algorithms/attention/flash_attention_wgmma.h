@@ -1195,6 +1195,7 @@ public:
             machine.registers(p);
             finish<V>(details, shared, i, tiles);
             rescaleOutput(o, rows, softmax);
+            machine.registers(s);   // pack() depends on s only: without this nothing would keep it behind the wait
             pack(s, p, softmax);
         }
 

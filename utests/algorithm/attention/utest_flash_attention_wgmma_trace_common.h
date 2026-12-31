@@ -142,11 +142,11 @@ struct Call {
         for (int b = 0; b < blocks(); ++b) most = std::max(most, tiles(b));
         return most;
     }
-    int events() const { return 5 * mostTiles(); }
+    int events() const { return 6 * mostTiles(); }
 };
 
 // The steps of a block, in the order in which the DPP calls registers()
-enum class Step { S, P_BEFORE, O_BEFORE, O_AFTER, P_AFTER };
+enum class Step { S, P_BEFORE, O_BEFORE, O_AFTER, P_AFTER, S_BEFORE_PACK };
 struct Event {
     Step step;
     int tile;
@@ -161,6 +161,7 @@ inline std::vector<Event> eventsOf(const int tiles) {
         if (i + 1 < tiles) events.push_back({ Step::S, i + 1 });
         events.push_back({ Step::O_AFTER, i });
         events.push_back({ Step::P_AFTER, i });
+        if (i + 1 < tiles) events.push_back({ Step::S_BEFORE_PACK, i + 1 });
     }
     return events;
 }
@@ -225,8 +226,8 @@ struct Value {
 inline std::vector<Value> valuesOf(const Call& c, const Step step, const int thread, const uint32_t* words) {
     const int warp = thread / 32, lane = thread % 32, t = lane % 4, first = warp * 16 + lane / 4;
     std::vector<Value> values;
-    if (step == Step::S || step == Step::O_BEFORE || step == Step::O_AFTER) {
-        const int n = step == Step::S ? c.keys : c.headDim;
+    if (step == Step::S || step == Step::S_BEFORE_PACK || step == Step::O_BEFORE || step == Step::O_AFTER) {
+        const int n = step == Step::S || step == Step::S_BEFORE_PACK ? c.keys : c.headDim;
         for (int i = 0; i < n / 2; ++i) {
             float x;
             memcpy(&x, &words[i], sizeof(x));
@@ -259,6 +260,7 @@ inline std::string nameOf(const Event& e, const int keys) {
         case Step::P_BEFORE: return "P of the" + of + " (the softmax)";
         case Step::O_BEFORE: return "O before the P V of the" + of + " (rescaled)";
         case Step::O_AFTER: return "O after the P V of the" + of;
+        case Step::S_BEFORE_PACK: return "the softmax of the" + of + ", in fp32";
         default: return "P of the" + of + ", after its P V";
     }
 }
