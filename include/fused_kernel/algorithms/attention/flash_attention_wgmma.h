@@ -39,8 +39,10 @@
  * - The registers of D and A have the layout of mma.sync: every warp has 16 of the 64 rows, as m16n8 and m16n8k16 (DEPTH 16)
  *   or m16n8k32 (DEPTH 32) fragments. So the scores of a thread, turned into probabilities, are its A of P V.
  * - The first product of a tile of scores is D = A B: get<0> of the INIT IOp is not used.
- * - The stages are NoStage: the bytes of Q, K and V are copied (AttentionStaging::COPY), so the reads are
- *   PerThreadRead<ND::_3D, T> with a T of 32 / DEPTH bytes.
+ * - The bytes of Q, K and V are copied, so the reads are PerThreadRead<ND::_3D, T>. With NoStage as the stages (COPY of
+ *   FlashAttentionMmaDPP) T has 32 / DEPTH bytes. K and V can also be stored in 1 byte per element and have stages that
+ *   convert them to bf16, for products of DEPTH 16 (COPY_THEN_STAGE of FlashAttentionMmaDPP, TokenDequantStage). The type of
+ *   the DPP does not name that: it follows from the stages.
  * - One thread loads a whole tile (cp.async.bulk.tensor), through a tensor map that the executor makes for each call. The
  *   rows past the end of a sequence arrive as zeros. No warp only loads: see "The loads" below.
  * - No block sparsity and no split of the KV range: details that have one of them throw std::invalid_argument.
@@ -362,6 +364,10 @@ __device__ __forceinline__ void waitFor(const uint32_t barrier, const int phase)
     } while (complete == 0);
     if constexpr (OTHER_BLOCKS) asm volatile("fence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
 }
+// The arrival of this thread, when its copies (cp.async) before it are complete
+__device__ __forceinline__ void arriveAfterCopies(const uint32_t barrier) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" :: "r"(barrier) : "memory");
+}
 // The box of a tensor map from (x, y, z) on, to the shared memory of this block, or of the blocks of a mask
 __device__ __forceinline__ void loadBox(const uint32_t to, const CUtensorMap& map, const int x, const int y, const int z,
                                         const uint32_t barrier) {
@@ -446,11 +452,13 @@ struct ProductsCheck {
     static constexpr bool valid = QK::valid && PV::valid && same;
 };
 
-// The read of one operand and its stage: COPY of the FlashAttentionMmaDPP
-template <int DEPTH, typename ReadIOp, typename StageIOp>
+// The read of one operand and its stage: COPY of the FlashAttentionMmaDPP or, for K and V (CAN_STAGE), COPY_THEN_STAGE
+template <int DEPTH, typename ReadIOp, typename StageIOp, bool CAN_STAGE>
 struct OperandCheck {
-    static constexpr bool copied = attention_mma_detail::CopiedBytes<ReadIOp>::value == 32 / DEPTH;
-    static constexpr bool stage = std::is_same_v<StageIOp, NoStage>;
+    static constexpr bool plain = std::is_same_v<StageIOp, NoStage>;
+    static constexpr bool copied = attention_mma_detail::CopiedBytes<ReadIOp>::value == (plain ? 32 / DEPTH : 1);
+    static constexpr bool stage =
+        plain || (CAN_STAGE && attention_mma_detail::OperandCheck<AttentionStaging::COPY_THEN_STAGE, DEPTH, ReadIOp, StageIOp>::valid);
     static constexpr bool valid = copied && stage;
 };
 
@@ -469,17 +477,18 @@ template <typename QIOp, typename KIOp, typename VIOp, typename Stages, typename
 struct IOpsCheck<QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp, true> {
     using Both = ProductsCheck<Products>;
     static constexpr int DEPTH = Both::valid ? Both::DEPTH : 16;
-    using Q = OperandCheck<DEPTH, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>>;
-    using K = OperandCheck<DEPTH, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>>;
-    using V = OperandCheck<DEPTH, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>>;
+    using Q = OperandCheck<DEPTH, QIOp, ElementOf<FlashAttentionMmaStages::Q, Stages>, false>;
+    using K = OperandCheck<DEPTH, KIOp, ElementOf<FlashAttentionMmaStages::K, Stages>, true>;
+    using V = OperandCheck<DEPTH, VIOp, ElementOf<FlashAttentionMmaStages::V, Stages>, true>;
+    static constexpr bool sameKV = K::plain == V::plain;
     using Compute = attention_mma_detail::ComputeCheck<DEPTH, Softmax, OutputIOp>;
-    static constexpr bool valid = Both::valid && Q::valid && K::valid && V::valid && Compute::valid;
+    static constexpr bool valid = Both::valid && Q::valid && K::valid && V::valid && sameKV && Compute::valid;
 };
 
 template <typename Stages, typename Products, typename Softmax>
 struct ShapeReport {
     static_assert(IsTupleOf<Stages, FlashAttentionMmaStages::SIZE>::value,
-                  "FlashAttentionWgmmaDPP needs its stages as a Tuple<NoStage, NoStage, NoStage>");
+                  "FlashAttentionWgmmaDPP needs its stages as a Tuple<NoStage, K stage, V stage>");
     static_assert(IsTupleOf<Products, FlashAttentionMmaProducts::SIZE>::value,
                   "FlashAttentionWgmmaDPP needs its products as a Tuple<QK^T product, P V product>");
     static_assert(IsTupleOf<Softmax, FlashAttentionMmaSoftmax::SIZE>::value,
@@ -506,13 +515,20 @@ struct ProductsReport {
                   "FlashAttentionWgmmaDPP: the QK^T product and the P V product must have the same DEPTH and the same machine");
     static constexpr bool reported = true;
 };
-template <int DEPTH, typename ReadIOp, typename StageIOp>
+template <int DEPTH, typename ReadIOp, typename StageIOp, bool CAN_STAGE>
 struct OperandReport {
-    using Check = OperandCheck<DEPTH, ReadIOp, StageIOp>;
+    using Check = OperandCheck<DEPTH, ReadIOp, StageIOp, CAN_STAGE>;
     static_assert(Check::copied,
                   "FlashAttentionWgmmaDPP copies the bytes of Q, K and V: each one is a PerThreadRead<ND::_3D, T>, with a "
-                  "2-byte T for products of DEPTH 16 and a 1-byte T for DEPTH 32");
-    static_assert(!Check::copied || Check::stage, "FlashAttentionWgmmaDPP has no stages: Q, K and V have NoStage");
+                  "2-byte T for products of DEPTH 16 and a 1-byte T for DEPTH 32, or for K and V with a stage");
+    static_assert(!Check::copied || Check::stage,
+                  "FlashAttentionWgmmaDPP: the stage of Q is NoStage; the ones of K and V are NoStage or, with products of DEPTH "
+                  "16, take Tuple<uint64_t, Point, bool> and give uint4 (TokenDequantStage)");
+    static constexpr bool reported = true;
+};
+template <bool SAME>
+struct StagesReport {
+    static_assert(SAME, "FlashAttentionWgmmaDPP: K and V must both have a stage, or none of them");
     static constexpr bool reported = true;
 };
 
@@ -538,10 +554,11 @@ struct IOpsReport<QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp, true> 
         First<!Check::Both::QK::valid, ProductReport<QK>,
         First<!Check::Both::PV::valid, ProductReport<PV>,
         First<!Check::Both::valid, ProductsReport<Products>,
-        First<!Check::Q::valid, OperandReport<Check::DEPTH, QIOp, QStage>,
-        First<!Check::K::valid, OperandReport<Check::DEPTH, KIOp, KStage>,
-        First<!Check::V::valid, OperandReport<Check::DEPTH, VIOp, VStage>,
-              attention_mma_detail::ComputeReport<Check::DEPTH, Softmax, OutputIOp>>>>>>>::reported;
+        First<!Check::Q::valid, OperandReport<Check::DEPTH, QIOp, QStage, false>,
+        First<!Check::K::valid, OperandReport<Check::DEPTH, KIOp, KStage, true>,
+        First<!Check::V::valid, OperandReport<Check::DEPTH, VIOp, VStage, true>,
+        First<!Check::sameKV, StagesReport<Check::sameKV>,
+              attention_mma_detail::ComputeReport<Check::DEPTH, Softmax, OutputIOp>>>>>>>>::reported;
 };
 
 // The IOps can be references (the arguments of the executors) or plain types
@@ -595,16 +612,30 @@ public:
     static constexpr int WARPS = TILE_Q / WARP_ROWS, THREADS = WARPS * 32;
     static constexpr int CLUSTER_BLOCKS = CLUSTER;
 
-    // Elements of 1 byte: a product cannot take V as it is (its columns side by side), so the threads turn it (turnV)
+    // What the threads do with a tile between its load and its products:
+    // - TURN_V, elements of 1 byte: a product cannot take V as it is (its columns side by side), so the threads turn it
+    // - STAGE_KV: K and V are stored in 1 byte per element, and their stages convert them to the 2 bytes of the products
     static constexpr bool TURN_V = DEPTH == 32;
+    template <size_t OPERAND>
+    using StageOf = attention_mma_detail::ElementOf<OPERAND, Stages>;
+    static constexpr bool STAGE_KV = !std::is_same_v<StageOf<FlashAttentionMmaStages::K>, NoStage>;
 
-    // Shared memory: the tile of Q, two buffers of K, two of V and, with TURN_V, two of V turned. Then the barriers
+    // Shared memory: the tile of Q; LOADS buffers for the loads of K, and of V; two buffers for the prepared tiles, of V with
+    // TURN_V, of K and of V with STAGE_KV; with STAGE_KV two buffers for the values per token of the stages (TokenValue, see
+    // TokenDequantStage). Then the barriers
+    static constexpr int LOADS = STAGE_KV ? 1 : 2;
     using QTile = attention_wgmma_detail::SharedTile<HEAD_DIM * (32 / DEPTH), TILE_Q>;
-    using KVTile = attention_wgmma_detail::SharedTile<HEAD_DIM * (32 / DEPTH), TILE_KV>;
+    using ProductTile = attention_wgmma_detail::SharedTile<HEAD_DIM * (32 / DEPTH), TILE_KV>;      // K and V for the products
+    using KVTile = attention_wgmma_detail::SharedTile<HEAD_DIM * (STAGE_KV ? 1 : 32 / DEPTH), TILE_KV>;       // as loaded
     using TurnedTile = attention_wgmma_detail::SharedTile<TILE_KV, HEAD_DIM>;
-    static constexpr int K_AT = QTile::BYTES, V_AT = K_AT + 2 * KVTile::BYTES, TURNED_AT = V_AT + 2 * KVTile::BYTES;
-    static constexpr int BARRIERS_AT = TURNED_AT + (TURN_V ? 2 * TurnedTile::BYTES : 0);
-    static constexpr int SMEM_BYTES = BARRIERS_AT + 128;
+    static constexpr int K_AT = QTile::BYTES, V_AT = K_AT + LOADS * KVTile::BYTES, PREPARED_AT = V_AT + LOADS * KVTile::BYTES;
+    static constexpr int PREPARED_B = TURN_V ? TurnedTile::BYTES : ProductTile::BYTES;
+    static constexpr int VALUES_AT = PREPARED_AT + (STAGE_KV ? 4 : TURN_V ? 2 : 0) * PREPARED_B;
+    template <size_t OPERAND>
+    static constexpr int VALUE_B = STAGE_KV ? attention_mma_detail::TokenValueOf<StageOf<OPERAND>>::BYTES : 0;
+    static constexpr int VALUES_B = TILE_KV * (VALUE_B<FlashAttentionMmaStages::K> + VALUE_B<FlashAttentionMmaStages::V>);
+    static constexpr int BARRIERS_AT = VALUES_AT + (2 * VALUES_B + 1023) / 1024 * 1024;
+    static constexpr int SMEM_BYTES = BARRIERS_AT + (STAGE_KV ? 192 : 128);
 
     // The arguments of the kernel of this DPP, launchDPP_Kernel<DPP, KernelArguments...> (for the shared-memory attribute)
     using KernelArguments = TypeList<FlashAttentionWgmmaKernelDetails, QIOp, KIOp, VIOp, Stages, Products, Softmax, OutputIOp>;
@@ -628,35 +659,49 @@ public:
 
 private:
     // ---- The loads
-    // The tiles of K and of V go to two buffers each, the tile i to the buffer i % 2. A buffer has a barrier, whose phase
-    // i / 2 is complete when the tile i is there, and a counter of the warps that have finished with the buffer. The last
-    // warp starts the load of the tile i + 2. So no warp waits for the others to load, and none has to do only that.
+    // The tiles of K and of V go to LOADS buffers each, the tile i to the buffer i % LOADS. A buffer has a barrier, whose phase
+    // i / LOADS is complete when the tile i is there, and a counter of the warps that have finished with the buffer. The last
+    // warp starts the load of the tile i + LOADS. So no warp waits for the others to load, and none has to do only that.
     // In a cluster the last warp of a block counts for its block, in the first block of the cluster, and the last block
     // starts the load for all the blocks that execute the tile. The first block of a cluster has always the most tiles
     enum Operand : int { K = 0, V = 1 };
+    template <Operand OPERAND>
+    static constexpr bool PREPARED = STAGE_KV || (TURN_V && OPERAND == V);
     static constexpr int BARRIERS = 8;                     // the bytes of one
+    // The barriers: 0 Q; 1, 2 the loads of K; 3, 4 of V; 5, 6 V prepared; 7, 8 a buffer for V prepared is free; 9 to 12 the
+    // counters of the loads; with STAGE_KV 13, 14 K prepared; 15, 16 a buffer for K prepared is free; 17, 18 the values per
+    // token of K; 19, 20 of V
     FK_DEVICE_STATIC uint32_t barrierOfQ(const uint32_t shared) { return shared + BARRIERS_AT; }
     FK_DEVICE_STATIC uint32_t barrierOf(const uint32_t shared, const Operand operand, const int tile) {
-        return shared + BARRIERS_AT + (1 + 2 * operand + tile % 2) * BARRIERS;
+        return shared + BARRIERS_AT + (1 + 2 * operand + tile % LOADS) * BARRIERS;
     }
-    FK_DEVICE_STATIC uint32_t barrierOfTurned(const uint32_t shared, const int tile) {
-        return shared + BARRIERS_AT + (5 + tile % 2) * BARRIERS;
+    FK_DEVICE_STATIC uint32_t barrierOfPrepared(const uint32_t shared, const Operand operand, const int tile) {
+        return shared + BARRIERS_AT + ((operand == V ? 5 : 13) + tile % 2) * BARRIERS;
     }
-    FK_DEVICE_STATIC uint32_t barrierOfFreeTurned(const uint32_t shared, const int tile) {
-        return shared + BARRIERS_AT + (7 + tile % 2) * BARRIERS;
+    FK_DEVICE_STATIC uint32_t barrierOfFree(const uint32_t shared, const Operand operand, const int tile) {
+        return shared + BARRIERS_AT + ((operand == V ? 7 : 15) + tile % 2) * BARRIERS;
+    }
+    FK_DEVICE_STATIC uint32_t barrierOfValues(const uint32_t shared, const Operand operand, const int tile) {
+        return shared + BARRIERS_AT + (17 + 2 * operand + tile % 2) * BARRIERS;
     }
     FK_DEVICE_STATIC uint32_t warpsAt(const uint32_t shared, const Operand operand, const int tile) {
-        return shared + BARRIERS_AT + 9 * BARRIERS + (2 * operand + tile % 2) * 4;
+        return shared + BARRIERS_AT + 9 * BARRIERS + (2 * operand + tile % LOADS) * 4;
     }
     FK_DEVICE_STATIC uint32_t blocksAt(const uint32_t shared, const Operand operand, const int tile) {
-        return shared + BARRIERS_AT + 11 * BARRIERS + (2 * operand + tile % 2) * 4;
+        return shared + BARRIERS_AT + 11 * BARRIERS + (2 * operand + tile % LOADS) * 4;
     }
-    static_assert(13 * BARRIERS <= SMEM_BYTES - BARRIERS_AT, "FlashAttentionWgmmaDPP: too few bytes for the barriers");
+    static_assert((STAGE_KV ? 21 : 13) * BARRIERS <= SMEM_BYTES - BARRIERS_AT,
+                  "FlashAttentionWgmmaDPP: too few bytes for the barriers");
     FK_DEVICE_STATIC uint32_t tileOf(const uint32_t shared, const Operand operand, const int tile) {
-        return shared + (operand == K ? K_AT : V_AT) + (tile % 2) * KVTile::BYTES;
+        return shared + (operand == K ? K_AT : V_AT) + (tile % LOADS) * KVTile::BYTES;
     }
-    FK_DEVICE_STATIC uint32_t turnedTile(const uint32_t shared, const int tile) {
-        return shared + TURNED_AT + (tile % 2) * TurnedTile::BYTES;
+    FK_DEVICE_STATIC uint32_t preparedTile(const uint32_t shared, const Operand operand, const int tile) {
+        return shared + PREPARED_AT + ((STAGE_KV ? 2 * operand : 0) + tile % 2) * PREPARED_B;
+    }
+    // The tile that the products read
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC uint32_t productTile(const uint32_t shared, const int tile) {
+        return PREPARED<OPERAND> ? preparedTile(shared, OPERAND, tile) : tileOf(shared, OPERAND, tile);
     }
 
     // The blocks of this cluster that execute a tile, as a mask, and how many counts of blocks its buffer has when all of
@@ -673,8 +718,8 @@ private:
         int counts = 0;
         #pragma unroll
         for (int b = 0; b < CLUSTER; ++b) {
-            const int last = ::min(tile, tilesOf(details, first + b) - 1);    // a block counts for the tiles 2, 3, ... last
-            counts += last < tile % 2 ? 0 : (last - tile % 2) / 2;
+            const int last = ::min(tile, tilesOf(details, first + b) - 1);    // a block counts for the tiles LOADS ... last
+            counts += last < tile % LOADS ? 0 : (last - tile % LOADS) / LOADS;
         }
         return static_cast<uint32_t>(counts);
     }
@@ -687,7 +732,7 @@ private:
         #pragma unroll
         for (int part = 0; part < KVTile::PARTS; ++part) {
             const uint32_t to = tileOf(shared, operand, tile) + part * KVTile::PART_B;
-            const int x = part * KVTile::LINE_B / (32 / DEPTH);
+            const int x = part * KVTile::LINE_B / (KVTile::ROW_B / HEAD_DIM);
             if constexpr (CLUSTER == 1) {
                 loadBox(to, map, x, tile * TILE_KV, blockIdx.y, barrierOf(shared, operand, tile));
             } else {
@@ -700,7 +745,7 @@ private:
     FK_DEVICE_STATIC void release(const FlashAttentionWgmmaKernelDetails& details, const uint32_t shared,
                                   const Operand operand, const int tile, const int tiles) {
         using namespace attention_wgmma_detail;
-        const int next = tile + 2;
+        const int next = tile + LOADS;
         if (next >= tiles) return;
         __syncwarp();
         if (threadIdx.x % 32 != 0) return;
@@ -716,7 +761,7 @@ private:
         }
     }
 
-    // The barriers and the first loads: Q, and the tiles 0 and 1 of K and V
+    // The barriers and the first loads: Q, and the first LOADS tiles of K and V
     FK_DEVICE_STATIC void start(const FlashAttentionWgmmaKernelDetails& details, const uint32_t shared, const int firstRow,
                                 const int tiles) {
         using namespace attention_wgmma_detail;
@@ -727,14 +772,21 @@ private:
                 #pragma unroll
                 for (int o = 0; o < 2; ++o) {
                     const Operand operand = static_cast<Operand>(o);
-                    initBarrier(barrierOf(shared, operand, i), 1);
-                    *static_cast<uint32_t*>(__cvta_shared_to_generic(warpsAt(shared, operand, i))) = 0;
-                    *static_cast<uint32_t*>(__cvta_shared_to_generic(blocksAt(shared, operand, i))) = 0;
-                    if (i < tiles) expectLoad(barrierOf(shared, operand, i), KVTile::BYTES);
+                    if (i < LOADS) {
+                        initBarrier(barrierOf(shared, operand, i), 1);
+                        *static_cast<uint32_t*>(__cvta_shared_to_generic(warpsAt(shared, operand, i))) = 0;
+                        *static_cast<uint32_t*>(__cvta_shared_to_generic(blocksAt(shared, operand, i))) = 0;
+                        if (i < tiles) expectLoad(barrierOf(shared, operand, i), KVTile::BYTES);
+                    }
+                    if constexpr (STAGE_KV) {
+                        initBarrier(barrierOfPrepared(shared, operand, i), THREADS);
+                        initBarrier(barrierOfFree(shared, operand, i), WARPS);
+                        initBarrier(barrierOfValues(shared, operand, i), THREADS);
+                    }
                 }
                 if constexpr (TURN_V) {
-                    initBarrier(barrierOfTurned(shared, i), THREADS);
-                    initBarrier(barrierOfFreeTurned(shared, i), WARPS);
+                    initBarrier(barrierOfPrepared(shared, V, i), THREADS);
+                    initBarrier(barrierOfFree(shared, V, i), WARPS);
                 }
             }
             expectLoad(barrierOfQ(shared), QTile::BYTES);
@@ -750,7 +802,7 @@ private:
             clusterBarrier();
         }
         if (threadIdx.x == 0 && blockIdx.x % CLUSTER == 0) {
-            for (int i = 0; i < ::min(tiles, 2); ++i) {
+            for (int i = 0; i < ::min(tiles, LOADS); ++i) {
                 const uint32_t blocks = CLUSTER == 1 ? 1u : blocksWithTile(details.attention, i);
                 loadTile(details, shared, K, i, blocks);
                 loadTile(details, shared, V, i, blocks);
@@ -758,20 +810,91 @@ private:
         }
     }
 
-    // ---- V turned: a row for every column of V, with the bytes of its keys side by side
+    // ---- A tile prepared for the products: by all the threads together, each one its part. The products wait for all of them
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC void prepare(const FlashAttentionWgmmaKernelDetails& details, const Stages& stages, const uint32_t shared,
+                                  const int tile, const int tiles) {
+        using namespace attention_wgmma_detail;
+        waitFor<(CLUSTER > 1)>(barrierOf(shared, OPERAND, tile), tile / LOADS);
+        if (tile >= 2) waitFor(barrierOfFree(shared, OPERAND, tile), tile / 2 - 1);
+        if constexpr (TURN_V) {
+            turnV(shared, tile);
+        } else {
+            waitFor(barrierOfValues(shared, OPERAND, tile), tile / 2);
+            stageTile<OPERAND>(details.attention, stages, shared, tile);
+        }
+        fenceStoresForProducts();
+        arriveAt(barrierOfPrepared(shared, OPERAND, tile));
+        if constexpr (STAGE_KV) {
+            if (tile + 1 < tiles) copyValues<OPERAND>(details.attention, stages, shared, tile + 1);
+        }
+        release(details, shared, OPERAND, tile, tiles);
+    }
+
+    // The values per token of a stage for the tile, one thread for each, and the arrival of every thread when its copy is
+    // there. The buffer has the values of the tile - 2: all the threads have converted it, because this one has waited for
+    // the prepared tile - 2 before its products
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC uint32_t valuesOf(const uint32_t shared, const int tile) {
+        return shared + VALUES_AT + (tile % 2) * VALUES_B + (OPERAND == V ? TILE_KV * VALUE_B<FlashAttentionMmaStages::K> : 0);
+    }
+    template <Operand OPERAND>
+    static constexpr size_t STAGE = OPERAND == K ? FlashAttentionMmaStages::K : FlashAttentionMmaStages::V;
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC void copyValues(const FlashAttentionMmaDetails& details, const Stages& stages, const uint32_t shared,
+                                     const int tile) {
+        static_assert(!STAGE_KV || TILE_KV <= THREADS, "FlashAttentionWgmmaDPP: more keys in a tile than threads");
+        constexpr int BYTES = VALUE_B<STAGE<OPERAND>>;
+        const int t = threadIdx.x;
+        if constexpr (BYTES > 0) {
+            if (t < TILE_KV) {
+                const auto& stage = get<STAGE<OPERAND>>(stages);
+                const bool inside = tile * TILE_KV + t < details.seqK;
+                const Point token{ 0, inside ? tile * TILE_KV + t : 0, static_cast<int>(blockIdx.y) };
+                attention_mma_detail::cp_async_value<BYTES>(valuesOf<OPERAND>(shared, tile) + t * BYTES,
+                                                            StageOf<STAGE<OPERAND>>::Operation::tokenValueAt(token, stage.params),
+                                                            inside ? BYTES : 0);
+            }
+        }
+        attention_wgmma_detail::arriveAfterCopies(barrierOfValues(shared, OPERAND, tile));
+    }
+    // The stage IOp of K or V on a tile, as in FlashAttentionMmaDPP: 8 bytes, the Point of the first one and whether their
+    // token is inside the sequence -> 8 elements of 2 bytes. A stage with a value per token gets it from shared memory
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC void stageTile(const FlashAttentionMmaDetails& details, const Stages& stages, const uint32_t shared,
+                                    const int tile) {
+        using StageIOp = StageOf<STAGE<OPERAND>>;
+        using Value = attention_mma_detail::TokenValueOf<StageIOp>;
+        const auto& stage = get<STAGE<OPERAND>>(stages);
+        const char* const from = static_cast<const char*>(__cvta_shared_to_generic(tileOf(shared, OPERAND, tile)));
+        char* const to = static_cast<char*>(__cvta_shared_to_generic(preparedTile(shared, OPERAND, tile)));
+        static_assert(!STAGE_KV || TILE_KV * HEAD_DIM / 8 % THREADS == 0 || TILE_KV * HEAD_DIM / 8 > THREADS,
+                      "FlashAttentionWgmmaDPP: too few elements in a tile");
+        for (int i = threadIdx.x; i < TILE_KV * HEAD_DIM / 8; i += THREADS) {
+            const int r = i / (HEAD_DIM / 8), column = i % (HEAD_DIM / 8) * 8, key = tile * TILE_KV + r;
+            const auto input = make_tuple(*reinterpret_cast<const uint64_t*>(from + KVTile::swizzled(r, column)),
+                                          Point{ column, key, static_cast<int>(blockIdx.y) }, key < details.seqK);
+            uint4& output = *reinterpret_cast<uint4*>(to + ProductTile::swizzled(r, column * 2));
+            if constexpr (Value::BYTES > 0) {
+                const void* const values = __cvta_shared_to_generic(valuesOf<OPERAND>(shared, tile));
+                output = StageIOp::Operation::exec(input, static_cast<const typename Value::type*>(values)[r]);
+            } else {
+                output = input | stage;
+            }
+        }
+    }
+
+    // V turned: a row for every column of V, with the bytes of its keys side by side
     // The 32 keys of an A and a B fragment can come in any order, if it is the same in both. A lane has the scores of the
     // keys 2t and 2t + 1 (t = laneId % 4) of every 8, and the 4 bytes of a register of its A are the keys at the positions
     // 4t ... 4t + 3 of 16. So the position 4t + r takes the key 2t + r % 2 + 8 (r / 2), as in FlashAttentionMmaDPP.
     // A thread turns 4 x 4 bytes at a time: the bytes of 4 columns for the 4 keys of a register. The 32 threads of a warp take
     // 64 keys and 8 columns at a time, so that they read, and write, 32 different banks of shared memory with lines of 128
     // bytes. This moves bytes and changes no value.
-    FK_DEVICE_STATIC void turnV(const FlashAttentionWgmmaKernelDetails& details, const uint32_t shared, const int tile,
-                                const int tiles) {
+    FK_DEVICE_STATIC void turnV(const uint32_t shared, const int tile) {
         using namespace attention_wgmma_detail;
-        waitFor<(CLUSTER > 1)>(barrierOf(shared, V, tile), tile / 2);
-        if (tile >= 2) waitFor(barrierOfFreeTurned(shared, tile), tile / 2 - 1);
         const char* const from = static_cast<const char*>(__cvta_shared_to_generic(tileOf(shared, V, tile)));
-        char* const to = static_cast<char*>(__cvta_shared_to_generic(turnedTile(shared, tile)));
+        char* const to = static_cast<char*>(__cvta_shared_to_generic(preparedTile(shared, V, tile)));
         const int lane = threadIdx.x % 32;
         const int t = lane % 4, keys16 = lane / 4 % 4;
         constexpr int STEPS = (TILE_KV / 64) * (HEAD_DIM / 32) * 4;
@@ -794,9 +917,6 @@ private:
                 *reinterpret_cast<uint32_t*>(to + TurnedTile::swizzled(column + c, block16 * 16 + 4 * t)) = turned[c];
             }
         }
-        fenceStoresForProducts();
-        arriveAt(barrierOfTurned(shared, tile));
-        release(details, shared, V, tile, tiles);
     }
 
     // ---- The products of a tile, DEPTH elements after DEPTH elements
@@ -807,7 +927,8 @@ private:
         #pragma unroll
         for (int j = 0; j < HEAD_DIM / DEPTH; ++j) {
             static_cast<void>(WgmmaOperands{ s, nullptr, QTile::columns(shared, row, j * 32),
-                                             KVTile::columns(tileOf(shared, K, tile), 0, j * 32), TILE_KV, false, j > 0 } | qk);
+                                             ProductTile::columns(productTile<K>(shared, tile), 0, j * 32), TILE_KV, false,
+                                             j > 0 } | qk);
         }
     }
     // O = P V + O
@@ -816,28 +937,31 @@ private:
                                      const uint32_t shared, const int tile) {
         #pragma unroll
         for (int j = 0; j < TILE_KV / DEPTH; ++j) {
-            const uint64_t v = TURN_V ? TurnedTile::columns(turnedTile(shared, tile), 0, j * 32)
-                                      : KVTile::rows(tileOf(shared, V, tile), j * DEPTH);
+            const uint64_t v = TURN_V ? TurnedTile::columns(productTile<V>(shared, tile), 0, j * 32)
+                                      : ProductTile::rows(productTile<V>(shared, tile), j * DEPTH);
             static_cast<void>(WgmmaOperands{ o, p[j], 0, v, HEAD_DIM, !TURN_V, true } | pv);
         }
     }
-    FK_DEVICE_STATIC void waitForV(const uint32_t shared, const int tile) {
+    // Until the products can read a tile of K or V
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC void waitForTile(const uint32_t shared, const int tile) {
         using namespace attention_wgmma_detail;
-        if constexpr (TURN_V) {
-            waitFor(barrierOfTurned(shared, tile), tile / 2);
+        if constexpr (PREPARED<OPERAND>) {
+            waitFor(barrierOfPrepared(shared, OPERAND, tile), tile / 2);
         } else {
-            waitFor<(CLUSTER > 1)>(barrierOf(shared, V, tile), tile / 2);
+            waitFor<(CLUSTER > 1)>(barrierOf(shared, OPERAND, tile), tile / LOADS);
         }
     }
-    // This warp has finished with the V of a tile that the products read
-    FK_DEVICE_STATIC void releaseV(const FlashAttentionWgmmaKernelDetails& details, const uint32_t shared, const int tile,
-                                   const int tiles) {
-        if constexpr (TURN_V) {
+    // The products of this warp have finished with a tile
+    template <Operand OPERAND>
+    FK_DEVICE_STATIC void finish(const FlashAttentionWgmmaKernelDetails& details, const uint32_t shared, const int tile,
+                                 const int tiles) {
+        if constexpr (PREPARED<OPERAND>) {
             if (tile + 2 >= tiles) return;
             __syncwarp();
-            if (threadIdx.x % 32 == 0) attention_wgmma_detail::arriveAt(barrierOfFreeTurned(shared, tile));
+            if (threadIdx.x % 32 == 0) attention_wgmma_detail::arriveAt(barrierOfFree(shared, OPERAND, tile));
         } else {
-            release(details, shared, V, tile, tiles);
+            release(details, shared, OPERAND, tile, tiles);
         }
     }
 
@@ -985,13 +1109,14 @@ public:
      *   start     S of tile 0; its softmax
      *   tile i    a. start S of tile i + 1, then P V of tile i: two groups of products
      *             b. wait for the first group; K of tile i + 1 is free
-     *             c. the softmax of tile i + 1, while P V runs. DEPTH 32: a part of V of tile i + 1 is turned too
+     *             c. the softmax of tile i + 1, while P V runs. Then a part of the tiles that have to be prepared: V of tile
+     *                i + 1 and, with STAGE_KV, K of tile i + 2
      *             d. wait for the second group; V of tile i is free
      *             e. the output rescaled, if a maximum changed; P of tile i + 1 packed
      *   end       P V of the last tile; the output normalised and written. A block of a cluster ends when the other one has all
      *             its tiles too */
     static __device__ void exec(const FlashAttentionWgmmaKernelDetails& details, const QIOp&, const KIOp&, const VIOp&,
-                                const Stages&, const Products& products, const Softmax& softmax, const OutputIOp& output) {
+                                const Stages& stages, const Products& products, const Softmax& softmax, const OutputIOp& output) {
 #if defined(__CUDA_ARCH__)
         static_assert(sizeof(Products) == 0 || __CUDA_ARCH__ >= 900,
                       "FlashAttentionWgmmaDPP needs the loads and the barriers of compute capability 9.0 or later (sm_90)");
@@ -1021,45 +1146,56 @@ public:
         for (int i = 0; i < HEAD_DIM / 2; ++i) o[i] = get<1>(init);
         Rows rows{ { get<3>(init), get<3>(init) }, { get<2>(init), get<2>(init) }, {}, false };
 
+        if constexpr (STAGE_KV) {
+            copyValues<K>(attention, stages, shared, 0);
+            copyValues<V>(attention, stages, shared, 0);
+            prepare<K>(details, stages, shared, 0, tiles);
+        }
         waitFor(barrierOfQ(shared), 0);
-        waitFor<(CLUSTER > 1)>(barrierOf(shared, K, 0), 0);
+        waitForTile<K>(shared, 0);
         machine.fence();
         multiplyQK(qk, s, shared, 0);
         machine.commit();
-        if constexpr (TURN_V) turnV(details, shared, 0, tiles);
+        if constexpr (STAGE_KV) {
+            if (tiles > 1) prepare<K>(details, stages, shared, 1, tiles);
+        }
+        if constexpr (PREPARED<V>) prepare<V>(details, stages, shared, 0, tiles);
         machine.template wait<0>();
         machine.registers(s);
-        release(details, shared, K, 0, tiles);
+        finish<K>(details, shared, 0, tiles);
         softmaxOf(s, rows, attention, softmax, firstRowOfWarp, 0);
         pack(s, p, softmax);
 
         for (int i = 0; i + 1 < tiles; ++i) {
-            waitFor<(CLUSTER > 1)>(barrierOf(shared, K, i + 1), (i + 1) / 2);
+            waitForTile<K>(shared, i + 1);
             machine.registers(p);
             machine.registers(o);
             machine.fence();
             multiplyQK(qk, s, shared, i + 1);
             machine.commit();
-            waitForV(shared, i);
+            waitForTile<V>(shared, i);
             machine.fence();
             multiplyPV(pv, o, p, shared, i);
             machine.commit();
 
             machine.template wait<1>();
             machine.registers(s);
-            release(details, shared, K, i + 1, tiles);
+            finish<K>(details, shared, i + 1, tiles);
             softmaxOf(s, rows, attention, softmax, firstRowOfWarp, i + 1);
-            if constexpr (TURN_V) turnV(details, shared, i + 1, tiles);
+            if constexpr (STAGE_KV) {
+                if (i + 2 < tiles) prepare<K>(details, stages, shared, i + 2, tiles);
+            }
+            if constexpr (PREPARED<V>) prepare<V>(details, stages, shared, i + 1, tiles);
 
             machine.template wait<0>();
             machine.registers(o);
             machine.registers(p);
-            releaseV(details, shared, i, tiles);
+            finish<V>(details, shared, i, tiles);
             rescaleOutput(o, rows, softmax);
             pack(s, p, softmax);
         }
 
-        waitForV(shared, tiles - 1);
+        waitForTile<V>(shared, tiles - 1);
         if constexpr (CLUSTER > 1) arriveInCluster();
         machine.registers(p);
         machine.registers(o);

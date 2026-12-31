@@ -94,9 +94,11 @@ bool wanted(const std::string& part) {
 
 struct Bf16Format {
     using Element = __nv_bfloat16;
+    using Stored = Element;              // of K and V
     using Real = WgmmaBf16;
     static constexpr const char* NAME = "bf16";
-    static constexpr double TOLERANCE = 3e-3;
+    static constexpr double TOLERANCE = 3e-3;                                  // to the exact output
+    static constexpr double LARGEST_TO_MMA = 2e-3, MEAN_TO_MMA = 1e-4;         // of the real products
     static Element from(const float x) { return __float2bfloat16(x); }
     static double value(const Element x) { return __bfloat162float(x); }
     static auto mma() { return MmaBf16::build(); }
@@ -105,15 +107,28 @@ struct Bf16Format {
 };
 struct E4m3Format {
     using Element = __nv_fp8_e4m3;
+    using Stored = Element;
     using Real = WgmmaE4m3;
     static constexpr const char* NAME = "e4m3";
     static constexpr double TOLERANCE = 5e-2;
+    // Three times what sums of 14 bits do: the stand-in on an RTX 4090 (14 bits) against the one on an RTX 5050 (24), the same
+    // calls: 0.011 in one value and 0.00007 in the mean of a call
+    static constexpr double LARGEST_TO_MMA = 3.5e-2, MEAN_TO_MMA = 2.1e-4;
     static Element from(const float x) { return Element(x); }
     static double value(const Element x) { return static_cast<float>(x); }
     static auto mma() { return MmaE4m3::build(); }
     static auto pack() { return PackE4m3x4::build(); }
     static auto rowMax(const float scale) { return ScaledShiftedRowMax::build({ scale, 8.f }); }
 };
+
+// Products in bf16, with K and V stored in e4m3 and one scale for each token, which their stages convert to bf16
+struct StoredE4m3Format : Bf16Format {
+    using Stored = __nv_fp8_e4m3;
+    static constexpr const char* NAME = "bf16 with K and V stored in e4m3";
+};
+// Whether K and V have a stage
+template <typename Format>
+constexpr bool STAGED = !std::is_same_v<typename Format::Stored, typename Format::Element>;
 
 struct Shape {
     int bh, seqQ, seqK;
@@ -150,18 +165,33 @@ struct Buffer {
 template <typename Format>
 struct Inputs {
     using T = typename Format::Element;
+    using S = typename Format::Stored;
     Shape shape;
     int headDim;
     std::vector<double> values[3];
-    std::vector<T> elements[3];
+    std::vector<T> q;
+    std::vector<S> kv[2];
+    std::vector<float> scales[2];        // of the tokens of K and V, with STAGED
     Inputs(const Shape& ofThese, const int d) : shape(ofThese), headDim(d) {
         std::mt19937 generator(1000 * d + shape.seqQ + 7 * shape.seqK);
         std::uniform_real_distribution<float> uniform(-1.f, 1.f);
         for (int t = 0; t < 3; ++t) {
             const size_t n = static_cast<size_t>(shape.bh) * (t == 0 ? shape.seqQ : shape.seqK) * d;
             for (size_t i = 0; i < n; ++i) {
-                elements[t].push_back(Format::from(uniform(generator)));
-                values[t].push_back(Format::value(elements[t].back()));
+                const float x = uniform(generator);
+                if constexpr (STAGED<Format>) {
+                    if (t > 0) {
+                        // the largest e4m3 value is 448, and the scales of two tokens differ by a factor of up to 8
+                        if (i % d == 0) scales[t - 1].push_back((0.5625f + 0.4375f * uniform(generator)) / 448.f);
+                        kv[t - 1].push_back(S(448.f * x));
+                        const float stored = static_cast<float>(kv[t - 1].back()) * scales[t - 1].back();
+                        values[t].push_back(Format::value(Format::from(stored)));
+                        continue;
+                    }
+                }
+                if (t == 0) q.push_back(Format::from(x));
+                else if constexpr (!STAGED<Format>) kv[t - 1].push_back(Format::from(x));
+                values[t].push_back(Format::value(Format::from(x)));
             }
         }
     }
@@ -205,29 +235,33 @@ std::vector<double> reference(const Inputs<Format>& in) {
 }
 
 // The DPPs of the test, as templates of the types of the IOps
-template <int HEAD_DIM, int CLUSTER, int TILE_KEYS>
+template <int HEAD_DIM, int CLUSTER, int TILE_KEYS, int TILE_ROWS = 0>
 struct Wgmma_ {
     template <typename... IOps>
-    using DPP = FlashAttentionWgmmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, CLUSTER, IOps..., 0, TILE_KEYS>;
+    using DPP = FlashAttentionWgmmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, CLUSTER, IOps..., TILE_ROWS, TILE_KEYS>;
 };
 template <int HEAD_DIM, int CLUSTER>
 struct ShortWgmma {
     template <typename...>
     using DPP = FlashAttentionWgmmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, CLUSTER>;
 };
-template <int HEAD_DIM, int TILE_KEYS>
+template <int HEAD_DIM, int TILE_KEYS, bool STAGE_KV>
 struct Mma {
     template <typename... IOps>
-    using DPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, AttentionStaging::COPY, AttentionStaging::COPY, IOps..., 64,
-                                     TILE_KEYS, 4>;
+    using DPP = FlashAttentionMmaDPP<ParArch::GPU_NVIDIA, HEAD_DIM, AttentionStaging::COPY,
+                                     STAGE_KV ? AttentionStaging::COPY_THEN_STAGE : AttentionStaging::COPY, IOps..., 64, TILE_KEYS, 4>;
 };
 
 // One call of a DPP on the inputs, with an output of floats
 template <typename Dpp, int HEAD_DIM, typename Format, typename Products, typename Epilogue>
 std::vector<float> attention(const Inputs<Format>& in, const Products& products, const Epilogue& epilogue) {
     using T = typename Format::Element;
+    using S = typename Format::Stored;
     const Shape s = in.shape;
-    const Buffer<T> q(in.elements[0]), k(in.elements[1]), v(in.elements[2]);
+    const Buffer<T> q(in.q);
+    const Buffer<S> k(in.kv[0]), v(in.kv[1]);
+    const Buffer<float> kScales(STAGED<Format> ? in.scales[0] : std::vector<float>(1)),
+                        vScales(STAGED<Format> ? in.scales[1] : std::vector<float>(1));
     const Buffer<float> out(static_cast<size_t>(s.bh) * s.seqQ * HEAD_DIM + GUARD, 0xff);   // NaN
     const float scale = LOG2_E / std::sqrt(static_cast<float>(HEAD_DIM));
     Stream stream;
@@ -235,8 +269,12 @@ std::vector<float> attention(const Inputs<Format>& in, const Products& products,
         executeOperations<typename Dpp::template DPP<std::decay_t<decltype(iOps)>...>>(
             stream, FlashAttentionMmaDetails{ s.bh, s.seqQ, s.seqK, s.causal }, iOps...);
     };
-    execute(makeAttentionRead<T>(q.data, s.bh, s.seqQ, HEAD_DIM), makeAttentionRead<T>(k.data, s.bh, s.seqK, HEAD_DIM),
-            makeAttentionRead<T>(v.data, s.bh, s.seqK, HEAD_DIM), make_tuple(NoStage{}, NoStage{}, NoStage{}), products,
+    const auto stage = [&](const Buffer<float>& scales) {
+        if constexpr (STAGED<Format>) return TokenDequantStage<S>::build({ scales.data, s.seqK });
+        else return NoStage{};
+    };
+    execute(makeAttentionRead<T>(q.data, s.bh, s.seqQ, HEAD_DIM), makeAttentionRead<S>(k.data, s.bh, s.seqK, HEAD_DIM),
+            makeAttentionRead<S>(v.data, s.bh, s.seqK, HEAD_DIM), make_tuple(NoStage{}, stage(kScales), stage(vScales)), products,
             make_tuple(AttentionInit::build(), KeepScore::build(), MaskOutsideScore::build(), FMax::build(),
                        Format::rowMax(scale), Exp2Difference::build(), MaxChanged::build(), Exp2ScaledProbability::build(scale),
                        Exp2ScaledEdgeProbability::build(scale), Add<float, float, float, UnaryType>::build(),
@@ -282,26 +320,31 @@ auto affine() { return Mul<float>::build(1.5f).then(Add<float>::build(-0.25f)); 
 
 // The keys of a tile in this test. In a build for the real products they are the ones of the short type, so that the kernels
 // of the test are the ones that a program executes. For the other GPUs, which can have only 99 KB of shared memory for a
-// block, they are 64 where 128 do not fit
+// block, they are 64 where 128 do not fit; and with converted K and V and a HEAD_DIM of 128 the tiles of Q have 64 rows there
 #if defined(FKL_TEST_WGMMA)
 template <int HEAD_DIM, typename Format>
 constexpr int KEYS = 128;
+template <int HEAD_DIM, typename Format>
+constexpr int ROWS = flashAttentionWgmmaRows(HEAD_DIM);
 #else
 template <int HEAD_DIM, typename Format>
-constexpr int KEYS = HEAD_DIM == 128 ? 64 : 128;
+constexpr int KEYS = HEAD_DIM == 128 || STAGED<Format> ? 64 : 128;
+template <int HEAD_DIM, typename Format>
+constexpr int ROWS = HEAD_DIM == 128 && STAGED<Format> ? 64 : flashAttentionWgmmaRows(HEAD_DIM);
 #endif
 
 // A call with the stand-in of the products, complete at once or late. mistakes: what its waits have found
 template <int HEAD_DIM, int CLUSTER, int TILE_KEYS, typename Format, typename Epilogue>
 std::vector<float> withStandIn(const Inputs<Format>& in, const Epilogue& epilogue, const bool late, uint32_t& mistakes,
                                const wgmma_standin::Mistake mistake = wgmma_standin::Mistake::NONE) {
-    const int rows = flashAttentionWgmmaRows(HEAD_DIM), blocks = ((in.shape.seqQ + rows - 1) / rows + CLUSTER - 1) / CLUSTER * CLUSTER;
+    constexpr int TILE_ROWS = ROWS<HEAD_DIM, Format>;
+    const int rows = TILE_ROWS, blocks = ((in.shape.seqQ + rows - 1) / rows + CLUSTER - 1) / CLUSTER * CLUSTER;
     const Buffer<wgmma_standin::Pending> pending(late ? static_cast<size_t>(blocks) * in.shape.bh * rows * 2 : 1, 0);
     const Buffer<uint32_t> count(1, 0);
     const wgmma_standin::Memory memory{ late ? pending.data : nullptr, count.data, mistake };
     const auto product = wgmma_standin::Product<typename Format::Element>::build(memory);
     const std::vector<float> got =
-        attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS>, HEAD_DIM>(in, make_tuple(product, product), epilogue);
+        attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS, TILE_ROWS>, HEAD_DIM>(in, make_tuple(product, product), epilogue);
     mistakes = count.download()[0];
     return got;
 }
@@ -313,11 +356,11 @@ void testShape(const Inputs<Format>& in, const std::vector<double>& exact, const
     const std::string name = std::string(Format::NAME) + ", HEAD_DIM " + std::to_string(HEAD_DIM) + ", " + nameOf(in.shape) +
                              (CLUSTER == 1 ? "" : ", clusters of " + std::to_string(CLUSTER));
     const auto report = [&](const std::string& how, const std::vector<float>& got, const uint32_t mistakes,
-                            const double toleranceToMma) {
+                            const double toleranceToMma, [[maybe_unused]] const double meanToMma = 0.0) {
         const Difference toMma = compare(got, mma);
         const Difference toExact = exact.empty() ? toMma : compare(got, exact);
         check(name + ", " + how,
-              toExact.within(Format::TOLERANCE) && toMma.within(toleranceToMma) && mistakes == 0,
+              toExact.within(Format::TOLERANCE) && toMma.within(toleranceToMma) && toMma.mean <= meanToMma && mistakes == 0,
               toExact.text() + "; to FlashAttentionMmaDPP " + std::to_string(toMma.largest) + ", mean " +
               std::to_string(toMma.mean) + "; " + std::to_string(mistakes) + " mistakes");
     };
@@ -335,7 +378,8 @@ void testShape(const Inputs<Format>& in, const std::vector<double>& exact, const
 #if defined(FKL_TEST_WGMMA)
     using Real = typename Format::Real;
     const auto products = make_tuple(Real::build(), Real::build());
-    report("real products", attention<ShortWgmma<HEAD_DIM, CLUSTER>, HEAD_DIM>(in, products, nothing()), 0, Format::TOLERANCE);
+    report("real products", attention<ShortWgmma<HEAD_DIM, CLUSTER>, HEAD_DIM>(in, products, nothing()), 0,
+           Format::LARGEST_TO_MMA, Format::MEAN_TO_MMA);
 #endif
 }
 
@@ -346,14 +390,14 @@ void testShapes(const std::vector<Shape>& shapes, const bool nativeClusters) {
         const Inputs<Format> in(shape, HEAD_DIM);
         const auto mmaProducts = make_tuple(Format::mma(), Format::mma());
         const std::vector<float> mma =
-            attention<Mma<HEAD_DIM, KEYS<HEAD_DIM, Format>>, HEAD_DIM>(in, mmaProducts, nothing());
+            attention<Mma<HEAD_DIM, KEYS<HEAD_DIM, Format>, STAGED<Format>>, HEAD_DIM>(in, mmaProducts, nothing());
         std::vector<double> exact, exactAffine;
         if (static_cast<double>(shape.bh) * shape.seqQ * shape.seqK < 2e7) {   // the longest ones have only the other DPP
             exact = reference(in);
             for (const double o : exact) exactAffine.push_back(1.5 * o - 0.25);
         }
         testShape<HEAD_DIM, 1>(in, exact, mma, exactAffine);
-        const int rows = flashAttentionWgmmaRows(HEAD_DIM), clusters = (shape.seqQ + 2 * rows - 1) / (2 * rows);
+        const int rows = ROWS<HEAD_DIM, Format>, clusters = (shape.seqQ + 2 * rows - 1) / (2 * rows);
         const int loads = shape.bh * clusters * (shape.seqK / KEYS<HEAD_DIM, Format> + 1) * (shape.causal ? 1 : 2);
         const bool all = nativeClusters || std::getenv("FKL_TEST_ALL_CLUSTERS") != nullptr;
         if (all || loads <= 250) {
@@ -413,13 +457,17 @@ std::string abandoned() {
     const uint32_t none = 0;
     cudaMemcpyToSymbol(attention_wgmma_detail::abandonedWaits, &none, sizeof(none));   // an error of the GPU does not matter here
     static const char* const NAMES[] = { "the load of Q", "the load of K, even tiles", "the load of K, odd tiles",
-                                         "the load of V, even tiles", "the load of V, odd tiles", "V turned, even tiles",
-                                         "V turned, odd tiles", "the buffer for V turned is free, even tiles",
-                                         "the buffer for V turned is free, odd tiles" };
+                                         "the load of V, even tiles", "the load of V, odd tiles", "V turned or converted, even tiles",
+                                         "V turned or converted, odd tiles", "the buffer for V turned or converted is free, even tiles",
+                                         "the buffer for V turned or converted is free, odd tiles", "", "", "", "",
+                                         "K converted, even tiles", "K converted, odd tiles",
+                                         "the buffer for K converted is free, even tiles",
+                                         "the buffer for K converted is free, odd tiles", "the scales of K, even tiles",
+                                         "the scales of K, odd tiles", "the scales of V, even tiles", "the scales of V, odd tiles" };
     const uint32_t index = wait.barrier % 1024 / 8;   // the barriers come after the tiles, at a multiple of 1024 bytes
     return "a wait gave up: block (" + std::to_string(wait.blockX) + ", " + std::to_string(wait.blockY) + "), thread " +
            std::to_string(wait.thread) + ", for the phase " + std::to_string(wait.phase) + " of the barrier of " +
-           (index < 9 ? NAMES[index] : "the address " + std::to_string(wait.barrier));
+           (index < 21 ? NAMES[index] : "the address " + std::to_string(wait.barrier));
 }
 
 // One form of a call: executes it, compares the output, and if it is wrong, or always, goes through the steps
@@ -428,13 +476,14 @@ bool stepsOf(const std::string& name, const Inputs<Format>& in, const std::vecto
              const bool always) {
     using Traced = wgmma_trace::Product<BaseIOp, SERIAL>;
     const Shape s = in.shape;
-    const wgmma_trace::Call call{ HEAD_DIM, s.bh, s.seqQ, s.seqK, s.causal, in.values, flashAttentionWgmmaRows(HEAD_DIM),
+    const wgmma_trace::Call call{ HEAD_DIM, s.bh, s.seqQ, s.seqK, s.causal, in.values, ROWS<HEAD_DIM, Format>,
                                   TILE_KEYS, CLUSTER, sizeof(typename Format::Element) == 1 };
     const HostBuffer<uint32_t> words(static_cast<size_t>(s.bh) * call.blocks() * call.threads() * call.events() * wgmma_trace::WORDS, 0xff);
     const auto product = Traced::build(wgmma_trace::Params<BaseIOp>{ base, { words.data, call.events() } });
     std::vector<float> got;
     try {
-        got = attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS>, HEAD_DIM>(in, make_tuple(product, product), nothing());
+        got = attention<Wgmma_<HEAD_DIM, CLUSTER, TILE_KEYS, ROWS<HEAD_DIM, Format>>, HEAD_DIM>(in, make_tuple(product, product),
+                                                                                               nothing());
     } catch (const std::exception& e) {
         const std::string waits = abandoned();
         check(name, false, std::string(e.what()) + (waits.empty() ? "" : ". " + waits));
@@ -469,7 +518,7 @@ void testStepsOf(const Shape& shape, const bool always) {
                              (CLUSTER == 1 ? "" : ", clusters of 2");
     using StandIn = wgmma_standin::Product<typename Format::Element>;
     const Buffer<uint32_t> count(1, 0);
-    const int rows = flashAttentionWgmmaRows(HEAD_DIM);
+    const int rows = ROWS<HEAD_DIM, Format>;
     const Buffer<wgmma_standin::Pending> pending(static_cast<size_t>(shape.seqQ / rows + 2) * shape.bh * rows * 2, 0);
     using wgmma_standin::Memory;
     using wgmma_standin::Mistake;
@@ -538,10 +587,14 @@ int runTests() {
             testSteps<128, Bf16Format>();
             testSteps<64, E4m3Format>();
             testSteps<128, E4m3Format>();
+            testSteps<64, StoredE4m3Format>();
+            testSteps<128, StoredE4m3Format>();
             testShapes<64, Bf16Format>(shapes(), major == 9);
             testShapes<128, Bf16Format>(shapes(), major == 9);
             testShapes<64, E4m3Format>(shapes(), major == 9);
             testShapes<128, E4m3Format>(shapes(), major == 9);
+            testShapes<64, StoredE4m3Format>(shapes(), major == 9);
+            testShapes<128, StoredE4m3Format>(shapes(), major == 9);
             testMistakes<COMPILES>();
             if (failures != 0) std::cout << failures << " check(s) of FlashAttentionWgmmaDPP FAILED" << std::endl;
             return failures == 0 ? 0 : -1;
