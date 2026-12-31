@@ -402,6 +402,7 @@ __device__ __forceinline__ void clusterBarrier() {
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    asm volatile("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");   // for the loads
 }
 // The same barrier in two halves: this thread has all the loads that other blocks can have started for it; and, before it ends,
 // all the threads of the cluster have theirs. So no block ends while a load that it started is on the way to another one
