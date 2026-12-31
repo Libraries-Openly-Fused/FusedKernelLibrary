@@ -105,6 +105,11 @@
 #if __has_include(<cuda_fp8.h>)
 #include <cuda_fp8.h>
 #endif
+#elif defined(FK_HIP_BACKEND)
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_fp16.h>
+#include <fused_kernel/core/data/array.h>
 #endif
 
 namespace fk {
@@ -195,10 +200,11 @@ public:
     }
 };
 
-#if defined(__NVCC__) || CLANG_HOST_DEVICE
+#if defined(__NVCC__) || CLANG_HOST_DEVICE || defined(FK_HIP_BACKEND)
 
 // ---- FlashAttentionMmaDPP (tensor cores) ----------------------------------------------------------------------------
 
+#if !defined(FK_HIP_BACKEND)
 // The product of both matrix products: Tuple<A, B, C> -> A B + C, one mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
 // on the registers of one thread: A the 4 registers of a 16 x 16 bf16 fragment, B the 2 of a 16 x 8 one, C and the result
 // the 4 floats of a 16 x 8 fp32 one, in the layout of the PTX ISA. mma.sync is a warp instruction: only the device pass
@@ -371,6 +377,108 @@ public:
     }
 };
 
+// The names of the products that a call can use on both back-ends (the ones of the HIP back-end are below)
+using MmaBf16 = MmaM16N8K16Bf16;
+using MmaF16 = MmaM16N8K16F16;
+using bf16 = __nv_bfloat16;
+using fp16 = __half;
+#if __has_include(<cuda_fp8.h>)
+using MmaE4m3 = MmaM16N8K32E4m3;
+using e4m3 = __nv_fp8_e4m3;
+#endif
+#else
+namespace attention_detail {
+// Two floats as the two halves of a word, the first in the low one, rounded to nearest. bf16: gfx12 has no conversion
+// instruction, so half a unit of the last place is added to the bits and the upper halves are taken (ties away from zero).
+// The addition would carry a NaN with the bits 0x7fff8000 or above (0x7fffffff is the NaN of CUDA) into the sign, and it
+// would become -0. toBf16x2 keeps every quiet NaN, with one more instruction for each value.
+FK_HOST_DEVICE_STATIC uint32_t toBf16x2(const float lo, const float hi) {
+    int l, h;
+    memcpy(&l, &lo, sizeof(l));
+    memcpy(&h, &hi, sizeof(h));
+    const uint32_t low = static_cast<uint32_t>(l < 0x7fff7fff ? l : 0x7fff7fff);
+    const uint32_t high = static_cast<uint32_t>(h < 0x7fff7fff ? h : 0x7fff7fff);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(__builtin_elementwise_add_sat(high, 0x8000u),
+                                 __builtin_elementwise_add_sat(low, 0x8000u), 0x07060302u);
+#else
+    const uint32_t a = low + 0x8000u < low ? 0xffffffffu : low + 0x8000u;
+    const uint32_t b = high + 0x8000u < high ? 0xffffffffu : high + 0x8000u;
+    return a >> 16 | (b & 0xffff0000u);
+#endif
+}
+// The same without that instruction, for the loop over the keys: a NaN has to be the one of the arithmetic (0x7fc00000)
+FK_HOST_DEVICE_STATIC uint32_t toBf16x2Fast(const float lo, const float hi) {
+    uint32_t l, h;
+    memcpy(&l, &lo, sizeof(l));
+    memcpy(&h, &hi, sizeof(h));
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(h + 0x8000u, l + 0x8000u, 0x07060302u);   // the upper halves of both, one instruction
+#else
+    return ((l + 0x8000u) >> 16) | ((h + 0x8000u) & 0xffff0000u);
+#endif
+}
+FK_HOST_DEVICE_STATIC uint32_t toF16x2(const float lo, const float hi) {
+    const _Float16 halves[2] = { static_cast<_Float16>(lo), static_cast<_Float16>(hi) };
+    uint32_t r;
+    memcpy(&r, halves, sizeof(r));
+    return r;
+}
+}  // namespace attention_detail
+// The product of both matrix products on the HIP back-end: Tuple<A, B, C> -> A B + C, one v_wmma_f32_16x16x16 of gfx12 on
+// the registers of one lane of a wave of 32 lanes. A and B are 16 x 16 fragments, C and the result 16 x 16 fp32 ones, and
+// lane l holds, as the RDNA4 ISA document (7.12.2) has it:
+//   A       the 8 elements k = 8 (l / 16) .. + 7 of row l % 16
+//   B       the 8 elements k = 8 (l / 16) .. + 7 of column l % 16
+//   C       the 8 accumulators of column l % 16, rows 8 (l / 16) .. + 7
+// Format is the type of the elements of A and B: bf16, fp16 or e4m3. With e4m3 the sum of the 16 products of an element is
+// exact before it is added to C, like the others.
+// Only the device pass emits it: the host pass, which FKL's __host__ __device__ operator| needs, returns C and is never
+// called. For a GPU without the instruction the device pass is a trap; the executor of the DPP refuses to launch there.
+template <typename Format>
+struct MmaM16N16K16 {
+private:
+    using SelfType = MmaM16N16K16<Format>;
+public:
+    FK_STATIC_STRUCT(MmaM16N16K16, SelfType)
+    using Operand = std::conditional_t<sizeof(Format) == 2, uint4, uint2>;
+    using Accumulators = Array<float, 8>;
+    using Parent = UnaryOperation<Tuple<Operand, Operand, Accumulators>, Accumulators, MmaM16N16K16<Format>>;
+    DECLARE_UNARY_PARENT
+    FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+        using V8f = float __attribute__((ext_vector_type(8)));
+        const V8f c = __builtin_bit_cast(V8f, get<2>(input));
+        if constexpr (std::is_same_v<Format, __hip_bfloat16>) {
+            using V8s = short __attribute__((ext_vector_type(8)));
+            return __builtin_bit_cast(Accumulators, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                __builtin_bit_cast(V8s, get<0>(input)), __builtin_bit_cast(V8s, get<1>(input)), c));
+        } else if constexpr (std::is_same_v<Format, __hip_fp8_e4m3>) {
+            using V2i = int __attribute__((ext_vector_type(2)));
+            return __builtin_bit_cast(Accumulators, __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+                __builtin_bit_cast(V2i, get<0>(input)), __builtin_bit_cast(V2i, get<1>(input)), c));
+        } else {
+            static_assert(std::is_same_v<Format, __half>, "MmaM16N16K16: the formats are bf16, fp16 and e4m3");
+            using V8h = _Float16 __attribute__((ext_vector_type(8)));
+            return __builtin_bit_cast(Accumulators, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                __builtin_bit_cast(V8h, get<0>(input)), __builtin_bit_cast(V8h, get<1>(input)), c));
+        }
+#elif defined(__HIP_DEVICE_COMPILE__)
+        __builtin_trap();
+        return get<2>(input);
+#else
+        return get<2>(input);
+#endif
+    }
+};
+using MmaBf16 = MmaM16N16K16<__hip_bfloat16>;
+using MmaF16 = MmaM16N16K16<__half>;
+using MmaE4m3 = MmaM16N16K16<__hip_fp8_e4m3>;
+using bf16 = __hip_bfloat16;
+using fp16 = __half;
+using e4m3 = __hip_fp8_e4m3;
+#endif // !defined(FK_HIP_BACKEND)
+
 // The score of an interior tile: Tuple<score, query row, key column> -> the score as it is (the scale is applied by the
 // row maximum and the probability)
 struct KeepScore {
@@ -495,9 +603,16 @@ public:
     FK_STATIC_STRUCT(Exp2Difference, SelfType)
     using Parent = UnaryOperation<Tuple<float, float>, float, Exp2Difference>;
     DECLARE_UNARY_PARENT
-    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+    FK_HOST_DEVICE_STATIC   // not constexpr: clang has no exp2 that is a constant expression
+#else
+    FK_HOST_DEVICE_FUSE
+#endif
+    OutputType exec(const InputType input) {
 #if defined(__CUDA_ARCH__)
         return ex2(get<0>(input) - get<1>(input));
+#elif defined(FK_HIP_BACKEND) && defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_exp2f(get<0>(input) - get<1>(input));
 #else
         return std::exp2(get<0>(input) - get<1>(input));
 #endif
@@ -535,10 +650,17 @@ public:
     FK_STATIC_STRUCT(Exp2ScaledProbability, SelfType)
     using Parent = BinaryOperation<Tuple<float, float>, float, float, Exp2ScaledProbability>;
     DECLARE_BINARY_PARENT
-    FK_HOST_DEVICE_FUSE OutputType exec(const InputType input, const ParamsType& scale) {
+#if defined(FK_HIP_BACKEND)
+    FK_HOST_DEVICE_STATIC   // not constexpr: clang has no exp2 that is a constant expression
+#else
+    FK_HOST_DEVICE_FUSE
+#endif
+    OutputType exec(const InputType input, const ParamsType& scale) {
         const float x = fmaf(get<0>(input), scale, -get<1>(input));
 #if defined(__CUDA_ARCH__)
         return ex2(x);
+#elif defined(FK_HIP_BACKEND) && defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_exp2f(x);
 #else
         return std::exp2(x);
 #endif
@@ -570,6 +692,8 @@ public:
         const float x = fmaf(get<0>(input), scale, -get<1>(input));
 #if defined(__CUDA_ARCH__)
         return ex2(x);
+#elif defined(FK_HIP_BACKEND) && defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_exp2f(x);
 #else
         return std::exp2(x);
 #endif
@@ -586,10 +710,15 @@ public:
     using Parent = UnaryOperation<Tuple<float, float>, uint32_t, PackBf16x2>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+        // a NaN is also in the sum of its row, which makes the whole row of the output NaN
+        return attention_detail::toBf16x2Fast(get<0>(input), get<1>(input));
+#else
         const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(get<0>(input), get<1>(input)));
         uint32_t r;
         memcpy(&r, &h, sizeof(r));
         return r;
+#endif
     }
 };
 
@@ -603,16 +732,23 @@ public:
     using Parent = UnaryOperation<Tuple<float, float>, uint32_t, PackF16x2>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+        return attention_detail::toF16x2(get<0>(input), get<1>(input));
+#else
         const __half2 h = __float22half2_rn(make_float2(get<0>(input), get<1>(input)));
         uint32_t r;
         memcpy(&r, &h, sizeof(r));
         return r;
+#endif
     }
 };
 
-#if __has_include(<cuda_fp8.h>)
+#if defined(FK_HIP_BACKEND) || __has_include(<cuda_fp8.h>)
 // Four floats as one word of 4 e4m3, the first in the low byte, rounded to nearest and saturated to the finite values:
-// Tuple<float, float, float, float> -> uint32_t (the probabilities as the A operand of an FP8 P V)
+// Tuple<float, float, float, float> -> uint32_t (the probabilities as the P operand of an FP8 P V)
+// In the device pass of the HIP back-end a value whose rounding is above 448, the largest e4m3 value, becomes NaN and is
+// not saturated: v_cvt_pk_fp8_f32 saturates only in a mode that also changes fp16 results. The probabilities are at most
+// 2^shift (ScaledShiftedRowMax), 256 with the shift of 8.
 struct PackE4m3x4 {
 private:
     using SelfType = PackE4m3x4;
@@ -621,6 +757,18 @@ public:
     using Parent = UnaryOperation<Tuple<float, float, float, float>, uint32_t, PackE4m3x4>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+        const int low = __builtin_amdgcn_cvt_pk_fp8_f32(get<0>(input), get<1>(input), 0, false);
+        return static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(get<2>(input), get<3>(input), low, true));
+#else
+        const uint32_t low = __hip_cvt_float2_to_fp8x2(::make_float2(get<0>(input), get<1>(input)),
+                                                       __HIP_SATFINITE, __HIP_E4M3);
+        const uint32_t high = __hip_cvt_float2_to_fp8x2(::make_float2(get<2>(input), get<3>(input)),
+                                                        __HIP_SATFINITE, __HIP_E4M3);
+        return low | (high << 16);
+#endif
+#else
         // Two casts of two values. The constructor of __nv_fp8x4_e4m3 from a float4 gives the same bits with one instruction
         // less, but the attention kernel of HEAD_DIM 128 is 1 % slower with it (RTX 5050, BKV 128).
         const uint32_t low = __nv_cvt_float2_to_fp8x2(make_float2(get<0>(input), get<1>(input)),
@@ -628,6 +776,7 @@ public:
         const uint32_t high = __nv_cvt_float2_to_fp8x2(make_float2(get<2>(input), get<3>(input)),
                                                        __NV_SATFINITE, __NV_E4M3);
         return low | (high << 16);
+#endif
     }
 };
 #endif
@@ -685,10 +834,14 @@ public:
     using Parent = UnaryOperation<float2, uint32_t, Float2ToBf16x2>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+        return attention_detail::toBf16x2(input.x, input.y);
+#else
         const __nv_bfloat162 h = __float22bfloat162_rn(input);
         uint32_t r;
         memcpy(&r, &h, sizeof(r));
         return r;
+#endif
     }
 };
 
@@ -702,10 +855,14 @@ public:
     using Parent = UnaryOperation<float2, uint32_t, Float2ToF16x2>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+        return attention_detail::toF16x2(input.x, input.y);
+#else
         const __half2 h = __float22half2_rn(input);
         uint32_t r;
         memcpy(&r, &h, sizeof(r));
         return r;
+#endif
     }
 };
 
@@ -719,11 +876,31 @@ public:
     using Parent = UnaryOperation<float, ushort, FloatToBf16>;
     DECLARE_UNARY_PARENT
     FK_HOST_DEVICE_STATIC OutputType exec(const InputType input) {
+#if defined(FK_HIP_BACKEND)
+        return static_cast<ushort>(attention_detail::toBf16x2(input, 0.f));
+#else
         return __bfloat16_as_ushort(__float2bfloat16(input));
+#endif
     }
 };
 
-#if __has_include(<cuda_fp8.h>)
+#if defined(FK_HIP_BACKEND)
+namespace attention_detail {
+// The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as floats
+template <bool UPPER>
+FK_HOST_DEVICE_STATIC float2 e4m3PairAsFloat(const uint32_t word) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    return make_<float2>(__builtin_amdgcn_cvt_f32_fp8(static_cast<int>(word), UPPER ? 2 : 0),
+                         __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(word), UPPER ? 3 : 1));
+#else
+    __hip_fp8_e4m3 first, second;
+    first.__x = static_cast<__hip_fp8_storage_t>(word >> (UPPER ? 16 : 0));
+    second.__x = static_cast<__hip_fp8_storage_t>(word >> (UPPER ? 24 : 8));
+    return make_<float2>(static_cast<float>(first), static_cast<float>(second));
+#endif
+}
+}  // namespace attention_detail
+#elif __has_include(<cuda_fp8.h>)
 namespace attention_detail {
 // The bytes 0 and 1 (UPPER false) or 2 and 3 of a word, two e4m3 values, as f16x2: one conversion instruction for the pair,
 // exact (every e4m3 value is an f16). A cast of each value emits the same instruction and uses one of its two results. The
@@ -759,7 +936,8 @@ struct TokenDequantStageParams {
 // The stage of a K or V tile staged as bytes (KV_STAGING COPY_THEN_STAGE): Tuple<the 8 bytes of 8 consecutive elements of
 // a token, the Point of the first one (x the column, y the token, z the plane), whether the token is inside the sequence>
 // -> the 8 values as bf16, in 4 bf16x2 words (uint4): float(byte as T) * the token's scale, rounded to nearest. A token
-// outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or __nv_fp8_e4m3.
+// outside the sequence has the scale 0 (its bytes are the zero fill of the copy). T is int8_t or e4m3 (__nv_fp8_e4m3, or
+// __hip_fp8_e4m3 on the HIP back-end).
 //
 // A stage with a VALUE PER TOKEN, here the scale. Read from GPU memory at the moment of the conversion, it makes every tile
 // wait for the memory. A stage can let FlashAttentionMmaDPP copy it ahead, together with the bytes, by declaring:
@@ -790,7 +968,12 @@ public:
         return convert(get<0>(input), get<2>(input) ? scale : 0.f);
     }
 private:
-    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float sc) {
+    FK_HOST_DEVICE_STATIC OutputType convert(const uint64_t packed, const float scale) {
+#if defined(FK_HIP_BACKEND)
+        const float sc = scale == scale ? scale : __builtin_nanf("");   // the NaN that toBf16x2Fast keeps
+#else
+        const float sc = scale;
+#endif
         uint32_t words[4];
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -801,7 +984,14 @@ private:
                 lo = static_cast<float>(b0) * sc;
                 hi = static_cast<float>(b1) * sc;
             } else {
-#if __has_include(<cuda_fp8.h>)
+#if defined(FK_HIP_BACKEND)
+                static_assert(std::is_same_v<T, e4m3>, "TokenDequantStage<T>: T is int8_t or e4m3");
+                const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
+                const float2 values = h % 2 == 0 ? attention_detail::e4m3PairAsFloat<false>(word)
+                                                 : attention_detail::e4m3PairAsFloat<true>(word);
+                lo = values.x * sc;
+                hi = values.y * sc;
+#elif __has_include(<cuda_fp8.h>)
                 static_assert(std::is_same_v<T, __nv_fp8_e4m3>, "TokenDequantStage<T>: T is int8_t or __nv_fp8_e4m3");
                 const uint32_t word = static_cast<uint32_t>(h < 2 ? packed : packed >> 32);
                 const float2 values = __half22float2(h % 2 == 0 ? attention_detail::e4m3PairAsF16<false>(word)
@@ -812,14 +1002,18 @@ private:
                 static_assert(std::is_same_v<T, int8_t>, "TokenDequantStage<T>: T is int8_t (no <cuda_fp8.h>)");
 #endif
             }
+#if defined(FK_HIP_BACKEND)
+            words[h] = attention_detail::toBf16x2Fast(lo, hi);
+#else
             const __nv_bfloat162 pair = __float22bfloat162_rn(make_float2(lo, hi));
             memcpy(&words[h], &pair, sizeof(uint32_t));
+#endif
         }
-        return make_uint4(words[0], words[1], words[2], words[3]);
+        return make_<uint4>(words[0], words[1], words[2], words[3]);
     }
 };
 
-#endif // defined(__NVCC__) || CLANG_HOST_DEVICE
+#endif // defined(__NVCC__) || CLANG_HOST_DEVICE || defined(FK_HIP_BACKEND)
 
 } // namespace fk
 
